@@ -824,7 +824,12 @@ Set `BINJA_DIFF_DISK_CACHE_MB` before launch to change the byte budget (maximum
 1048576 MiB). Zero bypasses disk reads and writes while leaving existing files
 in place. Successful disk reads refresh the artifact's modification time for
 retention ordering. Writes skip artifacts larger than the whole budget, and
-reads bypass existing oversized artifacts.
+reads bypass existing oversized artifacts. Extraction reads validate the
+header and checksum while loading the payload into its retained string.
+Writes pass the header and the existing payload separately to the atomic
+save file. This preserves the v1 artifact format and avoids allocating
+intermediate buffers the size of the extraction. The pair cache parses
+its read buffer directly.
 
 After a successful write, cleanup removes oversized legacy artifacts first,
 then the least recently accessed artifacts until both limits are met. It checks

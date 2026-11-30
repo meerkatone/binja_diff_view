@@ -174,9 +174,8 @@ CorpusResultRef runCorpus(const CorpusRunRequest& request,
 				    source->view, target->view);
 			else
 				DiffEngine::instance().invalidateMatchPair(source->view, target->view);
-			publishToGui(scheduler, [edge, completed, total, cached](CorpusScheduler* current) {
-				emit current->pairStarted(edge.source, edge.target,
-				    completed, total, cached != nullptr);
+			publishToGui(scheduler, [edge, completed, total, reused = bool(cached)](CorpusScheduler* current) {
+				emit current->pairStarted(edge.source, edge.target, completed, total, reused);
 			});
 
 			if (cached)
@@ -298,10 +297,13 @@ bool CorpusScheduler::start(const CorpusRunRequest& request)
 		measured->startingResidentBytes = m_startingResidentBytes;
 		measured->peakResidentBytes = m_peakResidentBytes;
 		result = measured;
-		m_running = false;
-		emit runFinished(result);
+		// A direct subscriber can start another run or close the workspace.
+		// Detach this run before emitting so its cleanup cannot touch the next one.
+		m_watcher->setParent(nullptr);
 		m_watcher->deleteLater();
 		m_watcher = nullptr;
+		m_running = false;
+		emit runFinished(result);
 	});
 
 	auto channel = std::make_shared<CorpusSchedulerChannel>();

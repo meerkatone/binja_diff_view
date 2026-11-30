@@ -25,6 +25,7 @@ For native unit checks, use an already configured build directory:
 cmake --build build --target \
   binja_diff_model_tests binja_diff_corpus_model_tests \
   binja_diff_corpus_persistence_tests binja_diff_corpus_metrics_tests \
+  binja_diff_corpus_scheduler_tests \
   binja_diff_weighted_cache_tests binja_diff_disk_cache_tests \
   binja_diff_shared_result_cache_tests binja_diff_keyed_work_gate_tests \
   binja_diff_token_emphasis_tests binja_diff_json_text_tests
@@ -37,10 +38,18 @@ test is neither built nor registered unless explicitly enabled. Historical
 corpus and curl headless utilities are excluded from the default build and
 remain available as explicit build targets.
 
+The corpus scheduler target is available when `BINJA_DIFF_BUILD_UI_PLUGIN` is
+enabled. It exercises the Qt worker and watcher with an unavailable fixture
+pair. A completion callback starts a second run immediately, then destroys
+the scheduler after the second completion. It requires no headless license.
+
 The disk-cache test uses a temporary directory to check combined byte/count
 limits, access promotion, oversized legacy entries, and exclusions for exports,
 pending files, and symlinks. Retention sorts artifacts by eviction priority only
-when their total size or count exceeds a limit. The test uses an isolated cache.
+when their total size or count exceeds a limit. The extraction test checks an
+actual atomic file write against the previous v1 bytes, restores it through
+the production reader, and rejects corrupted, truncated, oversized, and
+mismatched artifacts.
 
 The work-gate test checks same-key exclusion, progress on other keys, cancellation
 while an owner remains active, exception recovery, lease ownership and bounded
@@ -122,6 +131,14 @@ instance to load it. Use existing analyzed BNDBs and leave them unsaved.
 Record input names, function addresses, screenshots, and the unmodified export
 under `build/`. For an all-pairs check, compare five analyzed builds and verify
 that all ten pairs complete before checking the export.
+
+The 30 November review reopened two synthetic x86-64 Mach-O pairs in isolated
+profiles on Binary Ninja Personal 6.1.11226-dev. The `reference` → `equal` pair
+matched `_fixture_compute` at `0x100000340` on both sides with zero changed,
+removed, or added blocks. The `reference` → `changed` pair matched the same
+addresses and showed one changed block. The graph marked the `add` operand
+change from `0x4` to `0x9` in both panes. The screenshots and pair artifacts
+are local to the test build.
 
 ### Cache persistence through the MCP UI
 
@@ -214,6 +231,13 @@ cmake -S . -B build-commercial-headless -DBINJA_DIFF_RUN_INTEGRATION_TESTS=OFF
 ```
 
 ## Saved-input replays and performance
+
+In an isolated Apple Silicon test with a 128 MiB synthetic extraction, peak
+process RSS fell from 394 MiB to 138 MiB on read and from 382 MiB to 138 MiB on
+write. Each operation ran in its own process. Both writers produced identical
+files, and both readers verified the same SHA-256 checksum. These measurements
+cover cache I/O, including the retained payload, and exclude the Binary Ninja
+GUI, analysis, and Rust matching.
 
 For corpus serialization changes, an opt-in benchmark exports synthetic family
 records without opening BinaryViews:

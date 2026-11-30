@@ -267,8 +267,10 @@ Find these under **Settings → Binja Diff View**:
 ## Caches and environment variables
 
 Clean, fully analyzed binaries and BNDBs keep their extractions, function
-matches, and corpus settings in an on-disk cache, so reopening an unchanged
-pair is instant. Raw binaries are also keyed by the effective analysis
+matches, and corpus settings in an on-disk cache. Reopening an unchanged pair
+can reuse those matches while the selected function's overlay is rendered.
+Extraction cache reads and writes avoid intermediate copies of the full
+serialized snapshot. Raw binaries are also keyed by the effective analysis
 settings, so changing a setting recomputes their results. The
 cache lives in `binja_diff_view/` under Binary Ninja's cache directory, for
 example `~/Library/Caches/Vector 35/Binary Ninja/binja_diff_view` on macOS. It

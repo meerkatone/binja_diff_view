@@ -30,6 +30,7 @@
 #include "nlohmann/json.hpp"
 #include "diffmodel.h"
 #include "diskcache.h"
+#include "extractioncache.h"
 #include "extractionsettling.h"
 #include "jsontext.h"
 
@@ -150,8 +151,6 @@ std::string functionDisplayName(BinaryViewRef view, Ref<Symbol> symbol)
 }
 
 namespace {
-
-constexpr const char* kExtractionCacheMagic = "binja-diff-extraction-cache-v1";
 
 // Conservative retained-allocation estimate, including map nodes and evidence
 // strings. This is not a measurement of allocator overhead or process RSS.
@@ -1658,7 +1657,8 @@ std::optional<std::string> DiffEngine::persistentExtractionCachePath(BinaryViewR
 DiffEngine::BinaryExtractionRef DiffEngine::loadPersistentBinaryExtraction(
     BinaryViewRef view) const
 {
-	if (!diskCacheBudgetBytes()) return {};
+	const uint64_t budget = diskCacheBudgetBytes();
+	if (!budget) return {};
 	auto identity = persistentViewIdentity(view);
 	auto path = identity ? extractionCachePathForIdentity(*identity) : std::nullopt;
 	if (!identity || !path)
@@ -1666,29 +1666,15 @@ DiffEngine::BinaryExtractionRef DiffEngine::loadPersistentBinaryExtraction(
 	QFile file(QString::fromStdString(*path));
 	if (!file.open(QIODevice::ReadOnly))
 		return {};
-	if (static_cast<uint64_t>(file.size()) > diskCacheBudgetBytes())
+	if (static_cast<uint64_t>(file.size()) > budget)
 		return {};
 	try
 	{
-		QByteArray contents = file.readAll();
-		qsizetype first = contents.indexOf('\n');
-		qsizetype second = first < 0 ? -1 : contents.indexOf('\n', first + 1);
-		qsizetype third = second < 0 ? -1 : contents.indexOf('\n', second + 1);
-		if (first < 0 || second < 0 || third < 0
-		    || contents.left(first) != kExtractionCacheMagic)
-			throw std::runtime_error("invalid extraction cache header");
-		QByteArray storedIdentity = QByteArray::fromBase64(contents.mid(first + 1, second - first - 1));
-		if (storedIdentity.toStdString() != *identity)
-			throw std::runtime_error("extraction cache identity mismatch");
-		QByteArray expectedDigest = contents.mid(second + 1, third - second - 1);
-		QByteArray payload = contents.mid(third + 1);
-		QByteArray actualDigest = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
-		if (expectedDigest != actualDigest)
-			throw std::runtime_error("extraction cache payload checksum mismatch");
+		auto payload = readExtractionCache(file, *identity, budget);
 		LogInfo("binja_diff_view: restored persistent function extraction for %s",
 		    view->GetTypeName().c_str());
 		touchDiskCacheArtifact(file);
-		return std::make_shared<BinaryExtraction>(payload.toStdString());
+		return std::make_shared<BinaryExtraction>(std::move(payload));
 	}
 	catch (const std::exception& exception)
 	{
@@ -1703,7 +1689,8 @@ DiffEngine::BinaryExtractionRef DiffEngine::loadPersistentBinaryExtraction(
 void DiffEngine::storePersistentBinaryExtraction(BinaryViewRef view,
     const std::string& extraction, const PersistenceCheck& stillCurrent) const
 {
-	if (!diskCacheBudgetBytes()) return;
+	const uint64_t budget = diskCacheBudgetBytes();
+	if (!budget || extraction.size() > budget) return;
 	auto identity = persistentViewIdentity(view);
 	auto path = identity ? extractionCachePathForIdentity(*identity) : std::nullopt;
 	if (!identity || !path)
@@ -1711,22 +1698,23 @@ void DiffEngine::storePersistentBinaryExtraction(BinaryViewRef view,
 	QFileInfo info(QString::fromStdString(*path));
 	if (!QDir().mkpath(info.absolutePath()))
 		return;
-	QByteArray payload = QByteArray::fromStdString(extraction);
-	QByteArray contents = QByteArray(kExtractionCacheMagic) + '\n'
-	    + QByteArray::fromStdString(*identity).toBase64() + '\n'
-	    + QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex() + '\n'
-	    + payload;
-	if (static_cast<uint64_t>(contents.size()) > diskCacheBudgetBytes()) return;
 	QSaveFile file(info.absoluteFilePath());
 	if (!file.open(QIODevice::WriteOnly))
 		return;
-	if (file.write(contents) != contents.size())
+	switch (writeExtractionCache(file, *identity, extraction, budget))
 	{
+	case ExtractionCacheWrite::TooLarge:
+		file.cancelWriting();
+		break;
+	case ExtractionCacheWrite::Failed:
 		file.cancelWriting();
 		LogWarn("binja_diff_view: could not persist function extraction to %s", path->c_str());
+		break;
+	case ExtractionCacheWrite::Written:
+		if (commitIfCurrent(file, stillCurrent))
+			trimDiskCacheForArtifact(info.absoluteFilePath());
+		break;
 	}
-	else if (commitIfCurrent(file, stillCurrent))
-		trimDiskCacheForArtifact(info.absoluteFilePath());
 }
 
 DiffEngine::BinaryExtractionRef DiffEngine::extractBinaryForMatchCached(
@@ -1827,7 +1815,8 @@ std::optional<FunctionMatchMaps> DiffEngine::loadPersistentFunctionMatches(
 		return std::nullopt;
 	try
 	{
-		json root = json::parse(file.readAll().toStdString());
+		const QByteArray contents = file.readAll();
+		json root = json::parse(contents.constBegin(), contents.constEnd());
 		if (!root.is_object()
 		    || root.value("schema", 0) != CurrentMatchSchemaVersion
 		    || root.value("identity_a", "") != *identityA

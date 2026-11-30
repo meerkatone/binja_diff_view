@@ -1,5 +1,8 @@
 #include "diskcache.h"
+#include "extractioncache.h"
 #include "filedigest.h"
+#include <QtCore/QBuffer>
+#include <QtCore/QSaveFile>
 #include <QtCore/QTemporaryDir>
 #include <QtCore/QThread>
 #include <cstdlib>
@@ -10,11 +13,62 @@ using namespace bn_graph_diff;
 	std::fprintf(stderr, "disk cache check failed at line %d: %s\n", __LINE__, #value); \
 	std::abort(); } } while (false)
 
+static void checkExtractionCache(const QDir& root)
+{
+	const std::string identity = R"({"path":"/example/sample.bndb"})";
+	const std::string payload = "[\"" + std::string(1024 * 1024, 'x') + "\"]";
+	const QByteArray legacyPayload = QByteArray::fromStdString(payload);
+	const QByteArray legacy = QByteArray("binja-diff-extraction-cache-v1\n")
+	    + QByteArray::fromStdString(identity).toBase64() + '\n'
+	    + QCryptographicHash::hash(legacyPayload, QCryptographicHash::Sha256).toHex() + '\n'
+	    + legacyPayload;
+	const uint64_t budget = legacy.size();
+	QBuffer written;
+	check(written.open(QIODevice::WriteOnly));
+	check(writeExtractionCache(written, identity, payload, budget - 1) == ExtractionCacheWrite::TooLarge);
+	check(written.data().isEmpty());
+
+	const QString path = root.filePath("sample.cache");
+	QSaveFile saved(path);
+	check(saved.open(QIODevice::WriteOnly));
+	check(writeExtractionCache(saved, identity, payload, budget) == ExtractionCacheWrite::Written);
+	check(saved.commit());
+	QFile file(path);
+	check(file.open(QIODevice::ReadOnly));
+	check(file.readAll() == legacy);
+	check(file.seek(0));
+	check(readExtractionCache(file, identity, budget) == payload);
+
+	QBuffer input;
+	input.setData(legacy);
+	check(input.open(QIODevice::ReadOnly));
+	check(readExtractionCache(input, identity, budget) == payload);
+	input.close();
+
+	auto rejects = [&](const QByteArray& bytes, const std::string& requestedIdentity, uint64_t limit) {
+		input.setData(bytes);
+		check(input.open(QIODevice::ReadOnly));
+		bool refused = false;
+		try { readExtractionCache(input, requestedIdentity, limit); }
+		catch (const std::runtime_error&) { refused = true; }
+		check(refused);
+		input.close();
+	};
+	rejects(legacy, "different identity", budget);
+	rejects(legacy, identity, budget - 1);
+	rejects(legacy.chopped(1), identity, budget);
+	rejects(legacy.chopped(legacyPayload.size() + 3), identity, budget);
+	QByteArray corrupted = legacy;
+	corrupted[corrupted.size() - 2] = 'y';
+	rejects(corrupted, identity, budget);
+}
+
 int main()
 {
 	QTemporaryDir temporary;
 	check(temporary.isValid());
 	QDir root(temporary.path());
+	checkExtractionCache(root);
 	QString identityFixture = root.filePath("identity.bin");
 	{
 		QFile file(identityFixture);
