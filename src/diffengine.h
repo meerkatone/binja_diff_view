@@ -69,6 +69,10 @@ struct ExtractedBlock
 	std::vector<size_t> successors;   // indices into the extraction
 	BasicBlockRef basicBlock;     // IL (or disasm) block backing the node
 	std::string linesJson;        // pre-serialized [{tokens,text},...] for the engine
+	// Symbol and code-address token texts referenced in this block, used to
+	// prune whole-binary rename/addr maps before sending a single-function diff.
+	std::set<std::string> symbolTokens;
+	std::set<std::string> codeAddrTokens;
 };
 
 struct ExtractedFunction

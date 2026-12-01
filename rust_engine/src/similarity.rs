@@ -1,5 +1,5 @@
 use crate::{BasicBlockInfo, FunctionInfo, InstructionInfo};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 
 pub struct SimilarityAnalyzer;
@@ -7,14 +7,17 @@ pub struct SimilarityAnalyzer;
 impl SimilarityAnalyzer {
     /// Calculate Jaccard similarity between two sets of strings
     pub fn jaccard_similarity(set_a: &FxHashSet<String>, set_b: &FxHashSet<String>) -> f64 {
-        let intersection = set_a.intersection(set_b).count();
-        let union = set_a.union(set_b).count();
-
-        if union == 0 {
-            0.0 // Absence of a feature is not positive matching evidence.
-        } else {
-            intersection as f64 / union as f64
+        if set_a.is_empty() && set_b.is_empty() {
+            return 0.0; // Absence of a feature is not positive matching evidence.
         }
+        let (small, large) = if set_a.len() <= set_b.len() {
+            (set_a, set_b)
+        } else {
+            (set_b, set_a)
+        };
+        let intersection = small.iter().filter(|item| large.contains(*item)).count();
+        let union = set_a.len() + set_b.len() - intersection;
+        intersection as f64 / union as f64
     }
 
     /// Calculate cosine similarity between two frequency vectors
@@ -131,21 +134,50 @@ impl SimilarityAnalyzer {
             .count();
         let middle_a = &remaining_a[..remaining_a.len() - suffix];
         let middle_b = &remaining_b[..remaining_b.len() - suffix];
-        let (rows, columns) = if middle_a.len() >= middle_b.len() {
-            (middle_a, middle_b)
+        if middle_a.is_empty() || middle_b.is_empty() {
+            let dist = middle_a.len().max(middle_b.len());
+            return 1.0 - dist as f64 / max_len as f64;
+        }
+
+        // Intern mnemonics into dense u32 ids so the O(n*m) DP compares
+        // contiguous 4-byte integers instead of dereferencing InstructionInfo.
+        let mut table: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut next_id = 0u32;
+        let ids_a: Vec<u32> = middle_a
+            .iter()
+            .map(|i| {
+                *table.entry(i.mnemonic.as_str()).or_insert_with(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                })
+            })
+            .collect();
+        let ids_b: Vec<u32> = middle_b
+            .iter()
+            .map(|i| {
+                *table.entry(i.mnemonic.as_str()).or_insert_with(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                })
+            })
+            .collect();
+        let (rows, columns) = if ids_a.len() >= ids_b.len() {
+            (&ids_a, &ids_b)
         } else {
-            (middle_b, middle_a)
+            (&ids_b, &ids_a)
         };
 
         let mut prev: Vec<usize> = (0..=columns.len()).collect();
         let mut curr = vec![0usize; columns.len() + 1];
-        for i in 1..=rows.len() {
-            curr[0] = i;
-            for j in 1..=columns.len() {
-                curr[j] = if rows[i - 1].mnemonic == columns[j - 1].mnemonic {
-                    prev[j - 1]
+        for (i, &row_id) in rows.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &col_id) in columns.iter().enumerate() {
+                curr[j + 1] = if row_id == col_id {
+                    prev[j]
                 } else {
-                    1 + prev[j].min(curr[j - 1]).min(prev[j - 1])
+                    1 + prev[j + 1].min(curr[j]).min(prev[j])
                 };
             }
             std::mem::swap(&mut prev, &mut curr);

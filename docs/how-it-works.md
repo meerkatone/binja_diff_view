@@ -101,12 +101,14 @@ list, or close the workspace. Families must have finished rebuilding before an
 export can start.
 
 Exports stream through a 64 KiB buffer into `QSaveFile`, which publishes the
-destination after a successful final cancellation check. Cancellation or a
-write failure leaves an existing destination intact. JSON builds one family
-record at a time; CSV writes rows directly. This avoids a second complete JSON
+destination after a successful final cancellation check. Cancellation is checked
+across both pair and family loops, and cancellation or a write failure leaves an
+existing destination intact. JSON builds one family record at a time; CSV writes
+rows directly through a reusable row buffer. This avoids a second complete JSON
 tree and complete output strings, while retaining the captured family data and
 manifest. JSON whitespace and field order may differ; the exported schema and
-values are unchanged.
+values are unchanged. Constrained family construction merges smaller families
+into larger ones with move transfers.
 
 Corpus drill-down keeps the same snapshot boundary. Before opening a matrix,
 family, or reuse pair, the workspace checks that the retained result is still
@@ -440,7 +442,10 @@ The matcher deliberately favors predictable runtime on large binaries:
   dependents are pruned and assignment repeats against the smaller context set.
   Each retry strictly decreases that set. This is a terminating heuristic, not
   a monotone least-fixed-point solver. Tentative pairs never reserve endpoints.
-  Neighbor counts are recomputed from the complete surviving maps. Key buckets
+  Neighbor counts are maintained incrementally across refinement rounds from the
+  surviving maps (skipping a full prune only when every newly added pair has a
+  direct neighbor in the prior anchor/context set, and rediscovering alternative
+  candidates for freed endpoints whenever pruning removes a pair). Key buckets
   are stored without their full cross-product; inverse neighbor lists nominate
   only supported pairs per round, and loops check cancellation. Dense connected
   duplicate buckets can still yield many candidates. Function indices
@@ -623,12 +628,19 @@ Paired blocks are equal, cosmetic, or changed. Unpaired A blocks are removed;
 unpaired B blocks are added. A semantic line diff and token LCS refine changed
 blocks. Those refinements and the whole-function IL score are returned with the
 block correspondence, avoiding additional FFI/JSON calls for every changed
-block. Ordinary line/token diffs retain the original full-matrix alignment;
-large inputs switch to exact linear-memory Hirschberg alignment rather than an
-approximate positional fallback. Split-scoring rows are released before recursive
-alignment, keeping auxiliary row storage linear even for unrelated inputs whose
-splits remain at one end. Independent block preprocessing and changed-pair
-line diffs run in parallel; the whole-function score is computed alongside them.
+block. Ordinary line/token diffs intern canonical keys to `u32`, short-circuit disjoint
+inputs and matching leading prefixes, and retain the original full-matrix
+tie-breaking in a flat `u32` DP table; large inputs switch to exact
+linear-memory Hirschberg alignment rather than an approximate positional
+fallback. Split-scoring rows are released before recursive alignment (and zero-LCS
+subproblems return immediately), keeping auxiliary row storage linear even for
+unrelated inputs whose splits remain at one end. Independent block preprocessing
+and changed-pair line diffs run in parallel; the whole-function score is
+computed alongside them using prefix/suffix trimming and shared-key filtering.
+On the native side, per-function extraction reuses a precomputed section/segment
+address layout, prunes callee rename/address maps to tokens actually referenced
+by the baseline block, and splices pre-serialized block JSON without a parse
+round-trip.
 
 Block status also compares outgoing CFG targets through the completed block
 mapping, preserving edge multiplicity while ignoring block indices and edge
@@ -680,7 +692,9 @@ its positional correspondence.
 An eight-entry LRU retains exact extracted functions and block-diff output for
 recent selections. Its key includes both views, function starts, IL form, and
 the immutable match snapshot; analysis, symbol, and byte notifications evict
-every affected entry.
+every affected entry, and closing the last pane for a view clears its cached
+overlays so closed `Function` references are not retained. Overlay writes for a
+selected pair are batched under a single lock.
 
 ## Synchronized navigation
 

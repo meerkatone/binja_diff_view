@@ -2,6 +2,7 @@ use crate::{DiffResult, FunctionInfo, FunctionMatch};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -23,11 +24,19 @@ fn sha256_file(path: &str) -> Result<String> {
 }
 
 fn csv_field(value: &str) -> String {
-    let safe = if value
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
-    {
+    // Prefix untrusted text that spreadsheet applications could evaluate as a
+    // formula, including leading control whitespace and whitespace-prefixed
+    // formula characters.
+    let trimmed = value.trim_start_matches([' ', '\t', '\r', '\n']);
+    let needs_prefix = value
+        .as_bytes()
+        .first()
+        .is_some_and(|b| matches!(b, b'\t' | b'\r' | b'\n'))
+        || trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'=' | b'+' | b'-' | b'@'));
+    let safe = if needs_prefix {
         format!("'{value}")
     } else {
         value.to_string()
@@ -135,8 +144,9 @@ impl DatabaseManager {
 
         // Add matched functions
         for match_result in &database.matches {
-            csv_content.push_str(&format!(
-                "{},{:x},{},{:x},{:.4},{:.4},{:?},{},{},{},{},{},{}\n",
+            let _ = writeln!(
+                csv_content,
+                "{},{:x},{},{:x},{:.4},{:.4},{:?},{},{},{},{},{},{}",
                 csv_field(&match_result.function_a.name),
                 match_result.function_a.address,
                 csv_field(&match_result.function_b.name),
@@ -150,7 +160,7 @@ impl DatabaseManager {
                 match_result.function_b.basic_blocks.len(),
                 match_result.function_a.instruction_count,
                 match_result.function_b.instruction_count
-            ));
+            );
         }
 
         fs::write(output_path, csv_content).context("Failed to write CSV file")?;
@@ -185,11 +195,12 @@ impl DatabaseManager {
 
         // Insert data
         for match_result in &database.matches {
-            sql_content.push_str(&format!(
-                "INSERT INTO function_matches (function_a_name, function_a_address, function_b_name, function_b_address, similarity, confidence, match_type, size_a, size_b, bb_count_a, bb_count_b, instr_count_a, instr_count_b) VALUES ('{}', '0x{:016x}', '{}', '0x{:016x}', {:.4}, {:.4}, '{:?}', {}, {}, {}, {}, {}, {});\n",
-                match_result.function_a.name.replace("'", "''"),
+            let _ = writeln!(
+                sql_content,
+                "INSERT INTO function_matches (function_a_name, function_a_address, function_b_name, function_b_address, similarity, confidence, match_type, size_a, size_b, bb_count_a, bb_count_b, instr_count_a, instr_count_b) VALUES ('{}', '0x{:016x}', '{}', '0x{:016x}', {:.4}, {:.4}, '{:?}', {}, {}, {}, {}, {}, {});",
+                match_result.function_a.name.replace('\'', "''"),
                 match_result.function_a.address,
-                match_result.function_b.name.replace("'", "''"),
+                match_result.function_b.name.replace('\'', "''"),
                 match_result.function_b.address,
                 match_result.similarity,
                 match_result.confidence,
@@ -201,7 +212,7 @@ impl DatabaseManager {
                 // Result functions are slimmed; `instructions` is empty here.
                 match_result.function_a.instruction_count,
                 match_result.function_b.instruction_count
-            ));
+            );
         }
 
         fs::write(output_path, sql_content).context("Failed to write SQL file")?;
@@ -365,8 +376,14 @@ impl DatabaseManager {
             manual_matches,
             average_similarity,
             average_confidence,
-            unmatched_functions_a: database.metadata.total_functions_a - total_matches,
-            unmatched_functions_b: database.metadata.total_functions_b - total_matches,
+            unmatched_functions_a: database
+                .metadata
+                .total_functions_a
+                .saturating_sub(total_matches),
+            unmatched_functions_b: database
+                .metadata
+                .total_functions_b
+                .saturating_sub(total_matches),
         }
     }
 }
@@ -490,5 +507,22 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("v&lt;b&gt;1&lt;/b&gt;"));
         assert!(html.contains("it&#39;s_parse"));
+    }
+
+    #[test]
+    fn csv_field_guards_whitespace_prefixed_formulas_and_newlines() {
+        assert_eq!(csv_field(" =1+1"), "\"' =1+1\"");
+        assert_eq!(csv_field("\nfoo"), "\"'\nfoo\"");
+        assert_eq!(csv_field("normal"), "\"normal\"");
+    }
+
+    #[test]
+    fn statistics_saturate_when_loaded_metadata_counts_are_smaller_than_matches() {
+        let mut db = database("now");
+        db.metadata.total_functions_a = 0;
+        db.metadata.total_functions_b = 0;
+        let stats = DatabaseManager::generate_statistics(&db);
+        assert_eq!(stats.unmatched_functions_a, 0);
+        assert_eq!(stats.unmatched_functions_b, 0);
     }
 }

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <exception>
 #include <charconv>
 #include <chrono>
@@ -214,6 +215,92 @@ std::optional<uint64_t> displayedIntegerValue(std::string_view text)
 	return value;
 }
 
+// Snapshot of a BinaryView's immutable address layout for one extraction pass.
+// Precomputing sorted, merged section and segment intervals replaces thousands
+// of core GetSections()/GetSectionsAt()/GetSegmentAt() FFI calls with an
+// in-memory binary search.
+class ViewAddressLayout
+{
+  public:
+	explicit ViewAddressLayout(BinaryView* view)
+	{
+		if (!view)
+			return;
+		m_start = view->GetStart();
+		m_imageRelativeTables = view->GetTypeName() == "PE";
+		m_pointerSize = std::max<size_t>(1, view->GetAddressSize());
+		for (const auto& section : view->GetSections())
+		{
+			if (!section)
+				continue;
+			const uint64_t start = section->GetStart();
+			const uint64_t length = section->GetLength();
+			if (length == 0)
+				continue;
+			const uint64_t end = start <= UINT64_MAX - length ? start + length : UINT64_MAX;
+			m_sections.emplace_back(start, end);
+		}
+		mergeIntervals(m_sections);
+		for (const auto& segment : view->GetSegments())
+		{
+			if (!segment)
+				continue;
+			const uint64_t start = segment->GetStart();
+			const uint64_t length = segment->GetLength();
+			if (length == 0)
+				continue;
+			const uint64_t end = start <= UINT64_MAX - length ? start + length : UINT64_MAX;
+			m_segments.emplace_back(start, end);
+		}
+		mergeIntervals(m_segments);
+	}
+
+	uint64_t start() const { return m_start; }
+	size_t pointerSize() const { return m_pointerSize; }
+	bool hasSections() const { return !m_sections.empty(); }
+	bool imageRelativeTables() const { return m_imageRelativeTables; }
+	bool inSection(uint64_t address) const { return contains(m_sections, address); }
+	bool inSegment(uint64_t address) const { return contains(m_segments, address); }
+	bool isMapped(uint64_t address) const { return inSegment(address) || inSection(address); }
+
+  private:
+	using Range = std::pair<uint64_t, uint64_t>;
+
+	static void mergeIntervals(std::vector<Range>& ranges)
+	{
+		if (ranges.size() <= 1)
+			return;
+		std::sort(ranges.begin(), ranges.end());
+		size_t out = 0;
+		for (size_t i = 1; i < ranges.size(); i++)
+		{
+			if (ranges[i].first <= ranges[out].second)
+				ranges[out].second = std::max(ranges[out].second, ranges[i].second);
+			else
+				ranges[++out] = ranges[i];
+		}
+		ranges.resize(out + 1);
+	}
+
+	static bool contains(const std::vector<Range>& ranges, uint64_t address)
+	{
+		if (ranges.empty())
+			return false;
+		auto it = std::upper_bound(ranges.begin(), ranges.end(), address,
+		    [](uint64_t addr, const Range& range) { return addr < range.first; });
+		if (it == ranges.begin())
+			return false;
+		--it;
+		return address >= it->first && address < it->second;
+	}
+
+	uint64_t m_start = 0;
+	size_t m_pointerSize = 1;
+	bool m_imageRelativeTables = false;
+	std::vector<Range> m_sections;
+	std::vector<Range> m_segments;
+};
+
 // Decides whether an integer operand is relocatable address material, which
 // matching normalizes, or a literal, which must stay exact. Patches commonly
 // change only a literal: a bound (`cmp rdx, 0x100` -> `0xff`), a structure
@@ -240,13 +327,13 @@ class OperandAddressPolicy
 	// its 4 KiB-aligned headers in ordinary images.
 	static constexpr uint64_t kMinimumImageRelativeOffset = 0x1000;
 
-	OperandAddressPolicy(Ref<BinaryView> view, Function* func) :
-	    m_view(std::move(view)), m_start(m_view->GetStart()), m_hasSections(!m_view->GetSections().empty()),
-	    m_imageRelativeTables(m_view->GetTypeName() == "PE")
+	OperandAddressPolicy(const ViewAddressLayout& layout, Function* func) :
+	    m_layout(layout)
 	{
 		if (func)
 			for (const auto& block : func->GetBasicBlocks())
-				m_blockStarts.insert(block->GetStart());
+				if (block)
+					m_blockStarts.insert(block->GetStart());
 	}
 
 	bool isAddress(uint64_t value, const std::set<uint64_t>& lineReferences,
@@ -256,9 +343,9 @@ class OperandAddressPolicy
 			return true;
 		if (absolute(value))
 			return true;
-		return indexedMemoryOperand && m_imageRelativeTables
-		    && value >= kMinimumImageRelativeOffset && value <= UINT64_MAX - m_start
-		    && !m_view->GetSectionsAt(m_start + value).empty();
+		return indexedMemoryOperand && m_layout.imageRelativeTables()
+		    && value >= kMinimumImageRelativeOffset && value <= UINT64_MAX - m_layout.start()
+		    && m_layout.inSection(m_layout.start() + value);
 	}
 
   private:
@@ -266,24 +353,20 @@ class OperandAddressPolicy
 	{
 		if (value < kMinimumAbsoluteAddress)
 			return false;
-		if (!m_view->GetSectionsAt(value).empty())
+		if (m_layout.inSection(value))
 			return true;
 		// Raw images such as firmware blobs may have segments but no sections.
-		return !m_hasSections && m_view->GetSegmentAt(value);
+		return !m_layout.hasSections() && m_layout.inSegment(value);
 	}
 
-	// Function::GetView() can supply a temporary Ref; keep its wrapper alive.
-	Ref<BinaryView> m_view;
-	uint64_t m_start;
-	bool m_hasSections;
-	bool m_imageRelativeTables;
+	const ViewAddressLayout& m_layout;
 	std::set<uint64_t> m_blockStarts;
 };
 
 std::set<uint64_t> lineReferences(BinaryView* view, Function* func, Architecture* arch, uint64_t addr)
 {
 	std::set<uint64_t> references;
-	if (!func)
+	if (!view || !func)
 		return references;
 	for (uint64_t target : view->GetCodeReferencesFrom({func, arch, addr}))
 		references.insert(target);
@@ -313,12 +396,13 @@ bool integerOperandIsAddress(const OperandAddressPolicy& policy, const Instructi
 // Constants that do not form an absolute image address, including bounds and
 // masks, remain literal. Other architectures have no page-offset immediates, so
 // `mov eax, 1` and `mov eax, 2` stay a semantic change.
-static bool isResolvedPageOffset(BinaryView* bv, const ReferenceSource& source,
-    const std::vector<InstructionTextToken>& lineTokens, const InstructionTextToken& token)
+static bool isResolvedPageOffset(BinaryView* bv, const ViewAddressLayout& layout,
+    const ReferenceSource& source, const std::vector<InstructionTextToken>& lineTokens,
+    const InstructionTextToken& token, bool isAarch64,
+    const std::set<uint64_t>* knownReferences = nullptr)
 {
 	constexpr uint64_t kPageOffsetMask = 0xfff;
-	if (token.type != IntegerToken || !source.arch
-	    || source.arch->GetName().rfind("aarch64", 0) != 0)
+	if (!bv || !isAarch64 || token.type != IntegerToken || !source.arch)
 		return false;
 	std::optional<uint64_t> value = token.value;
 	if (*value > kPageOffsetMask)
@@ -330,11 +414,20 @@ static bool isResolvedPageOffset(BinaryView* bv, const ReferenceSource& source,
 	// offset.
 	auto isPageOffsetOf = [&](uint64_t target) {
 		return target > kPageOffsetMask && (target & kPageOffsetMask) == *value
-		    && (bv->GetSegmentAt(target) || !bv->GetSectionsAt(target).empty());
+		    && layout.isMapped(target);
 	};
-	for (uint64_t target : bv->GetCodeReferencesFrom(source))
-		if (isPageOffsetOf(target))
-			return true;
+	if (knownReferences)
+	{
+		for (uint64_t target : *knownReferences)
+			if (isPageOffsetOf(target))
+				return true;
+	}
+	else
+	{
+		for (uint64_t target : bv->GetCodeReferencesFrom(source))
+			if (isPageOffsetOf(target))
+				return true;
+	}
 	auto destination = std::find_if(lineTokens.begin(), lineTokens.end(),
 	    [](const InstructionTextToken& candidate) { return candidate.type == RegisterToken; });
 	if (destination == lineTokens.end() || !source.func)
@@ -356,10 +449,16 @@ static Ref<LowLevelILFunction> materializeFunctionAnalysis(Function* func)
 {
 	if (Ref<LowLevelILFunction> il = func->GetLowLevelILIfAvailable())
 		return il;
-	t_materializingFunctionAnalysis = true;
-	Ref<LowLevelILFunction> il = func->GetLowLevelIL();
-	t_materializingFunctionAnalysis = false;
-	return il;
+	struct MaterializingScope
+	{
+		bool previous;
+		MaterializingScope() : previous(t_materializingFunctionAnalysis)
+		{
+			t_materializingFunctionAnalysis = true;
+		}
+		~MaterializingScope() { t_materializingFunctionAnalysis = previous; }
+	} scope;
+	return func->GetLowLevelIL();
 }
 
 bool analysisOnlyMatchToken(const InstructionTextToken& token, bool annotationSeen)
@@ -744,10 +843,13 @@ std::string DiffEngine::call(JsonFn fn, const std::string& request)
 // native instructions with code references. `owner` is the function for every
 // IL form; its references and blocks decide whether a possible address is one.
 static json linesToJson(const std::vector<DisassemblyTextLine>& lines, Function* func,
-    Function* owner, std::vector<uint64_t>& lineAddrs, std::vector<size_t>& lineInstrIndices)
+    Function* owner, BinaryView* ownerView, BinaryView* funcView,
+    const ViewAddressLayout& layout, const OperandAddressPolicy& addressPolicy,
+    Architecture* ownerArch, Architecture* funcArch, bool funcIsAarch64,
+    std::vector<uint64_t>& lineAddrs, std::vector<size_t>& lineInstrIndices,
+    std::set<std::string>& symbolTokens, std::set<std::string>& codeAddrTokens)
 {
 	json out = json::array();
-	const OperandAddressPolicy addressPolicy(owner->GetView(), owner);
 	for (const auto& line : lines)
 	{
 		json tokens = json::array();
@@ -786,18 +888,30 @@ static json linesToJson(const std::vector<DisassemblyTextLine>& lines, Function*
 				continue;
 			}
 			const bool pageOffset = func
-			    && isResolvedPageOffset(func->GetView(),
-			        {func, func->GetArchitecture(), line.addr}, line.tokens, tok);
+			    && isResolvedPageOffset(funcView, layout,
+			        {func, funcArch, line.addr}, line.tokens, tok, funcIsAarch64);
 			BNInstructionTextTokenType kind = pageOffset ? AddressDisplayToken : tok.type;
 			// x86 renders most full-width immediates as possible addresses. A
 			// bound such as `cmp rdx, 0x100` must stay a constant in the overlay.
 			if (kind == PossibleAddressToken)
 			{
 				if (!references)
-					references = lineReferences(
-					    owner->GetView(), owner, owner->GetArchitecture(), line.addr);
+					references = lineReferences(ownerView, owner, ownerArch, line.addr);
 				if (!integerOperandIsAddress(addressPolicy, tok, tok.text, *references, false))
 					kind = IntegerToken;
+			}
+			if (kind == CodeSymbolToken || kind == ImportToken
+			    || kind == IndirectImportToken || kind == ExternalSymbolToken)
+				symbolTokens.insert(tok.text);
+			else if (kind == CodeRelativeAddressToken)
+			{
+				std::string_view trimmed(tok.text);
+				while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front())))
+					trimmed.remove_prefix(1);
+				while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back())))
+					trimmed.remove_suffix(1);
+				if (!trimmed.empty())
+					codeAddrTokens.emplace(trimmed);
 			}
 			tokens.push_back({{"kind", tokenKind(kind)}, {"text", tok.text}});
 			text += tok.text;
@@ -860,14 +974,25 @@ std::optional<ExtractedFunction> DiffEngine::extract(
 	ExtractedFunction out;
 	out.function = func;
 	out.viewType = viewType;
+	const Ref<BinaryView> ownerView = func->GetView();
+	const ViewAddressLayout layout(ownerView.GetPtr());
+	const OperandAddressPolicy addressPolicy(layout, func.GetPtr());
+	const Ref<Architecture> ownerArch = func->GetArchitecture();
+	const bool isNormalGraph = viewType.type == NormalFunctionGraph;
+	const bool funcIsAarch64 = isNormalGraph && ownerArch
+	    && ownerArch->GetName().rfind("aarch64", 0) == 0;
 	for (size_t i = 0; i < nodes.size(); i++)
 	{
 		ExtractedBlock block;
 		block.index = i;
 		block.basicBlock = nodes[i]->GetBasicBlock();
 		json lines = linesToJson(nodes[i]->GetLines(),
-		    viewType.type == NormalFunctionGraph ? func.GetPtr() : nullptr, func.GetPtr(),
-		    block.lineAddrs, block.lineInstrIndices);
+		    isNormalGraph ? func.GetPtr() : nullptr, func.GetPtr(),
+		    ownerView.GetPtr(), isNormalGraph ? ownerView.GetPtr() : nullptr,
+		    layout, addressPolicy, ownerArch.GetPtr(),
+		    isNormalGraph ? ownerArch.GetPtr() : nullptr, funcIsAarch64,
+		    block.lineAddrs, block.lineInstrIndices,
+		    block.symbolTokens, block.codeAddrTokens);
 		block.linesJson = dumpBinaryDerivedJson(lines);
 		block.firstAddr = block.lineAddrs.empty() ? func->GetStart() : block.lineAddrs.front();
 		for (const auto& edge : nodes[i]->GetOutgoingEdges())
@@ -952,15 +1077,16 @@ static std::optional<std::string> referencedString(BinaryView* bv, uint64_t addr
 	return stringReferenceText(bv, reference);
 }
 
-static void addStringTarget(BinaryView* bv, uint64_t address,
+static void addStringTarget(BinaryView* bv, size_t pointerSize, uint64_t address,
 	std::set<std::string>& strings)
 {
+	if (!address)
+		return;
 	if (auto value = referencedString(bv, address))
 		strings.insert(std::move(*value));
 
 	// Resolve common data wrappers, including CFString objects. The data-reference
 	// table remains stable when disassembly rendering or annotations change.
-	const size_t pointerSize = std::max<size_t>(1, bv->GetAddressSize());
 	for (uint64_t target : bv->GetDataReferencesFrom(address, pointerSize * 4))
 		if (auto value = referencedString(bv, target))
 			strings.insert(std::move(*value));
@@ -1011,7 +1137,8 @@ static FunctionStringMap derivedStringReferences(BinaryView* bv)
 // rust_diff Python frontend's _extract_function; structure hashes are computed
 // engine-side, and only A-vs-B consistency matters, so disassembly-text-based
 // mnemonics are fine).
-static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySettings* settings,
+static json matchFunctionToJson(BinaryView* bv, const ViewAddressLayout& layout,
+	Function* func, DisassemblySettings* settings,
 	const FunctionStringMap& derivedStrings)
 {
 	const Ref<LowLevelILFunction> analysis = materializeFunctionAnalysis(func);
@@ -1020,11 +1147,15 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 	if (auto found = derivedStrings.find(func->GetStart()); found != derivedStrings.end())
 		referencedStrings = found->second;
 	size_t instrCount = 0, byteCount = 0, edgeCount = 0;
-	const OperandAddressPolicy addressPolicy(bv, func);
+	const OperandAddressPolicy addressPolicy(layout, func);
+	const uint64_t imageStart = layout.start();
+	const size_t pointerSize = layout.pointerSize();
 	for (auto& bb : func->GetBasicBlocks())
 	{
 		json blockInstrs = json::array();
 		size_t blockInstrCount = 0;
+		const Ref<Architecture> bbArch = bb->GetArchitecture();
+		const bool bbIsAarch64 = bbArch && bbArch->GetName().rfind("aarch64", 0) == 0;
 		for (auto& line : bb->GetDisassemblyText(settings))
 		{
 			std::string mnemonic;
@@ -1035,7 +1166,7 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 			bool memoryOperandScaled = false;
 			bool annotationSeen = false;
 			const std::set<uint64_t> references =
-			    lineReferences(bv, func, bb->GetArchitecture(), line.addr);
+			    lineReferences(bv, func, bbArch.GetPtr(), line.addr);
 			for (const auto& tok : line.tokens)
 			{
 				// An `adrp` operand is a 4 KiB page base, not a reference: the string
@@ -1044,15 +1175,15 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 				// code reference, so `adrp` references are skipped below as well.
 				if ((tok.type == DataSymbolToken || tok.type == PossibleAddressToken
 				        || tok.type == AddressDisplayToken || tok.type == IntegerToken)
-				    && mnemonic != "adrp")
+				    && mnemonic != "adrp" && tok.value != 0)
 				{
-					addStringTarget(bv, tok.value, referencedStrings);
+					addStringTarget(bv, pointerSize, tok.value, referencedStrings);
 					// Image-relative tables point into sections. Offsets such as
 					// `[x8, #0x1c0]` would otherwise land in the Mach-O header and
 					// collect load-command strings like `/usr/lib/dyld`.
-					if (tok.value <= UINT64_MAX - bv->GetStart()
-					    && !bv->GetSectionsAt(bv->GetStart() + tok.value).empty())
-						addStringTarget(bv, bv->GetStart() + tok.value, referencedStrings);
+					if (tok.value <= UINT64_MAX - imageStart
+					    && layout.inSection(imageStart + tok.value))
+						addStringTarget(bv, pointerSize, imageStart + tok.value, referencedStrings);
 				}
 				if (tok.type == InstructionToken && mnemonic.empty())
 				{
@@ -1065,9 +1196,12 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 					annotationSeen = true;
 				if (analysisOnlyMatchToken(tok, annotationSeen))
 					continue;
-				std::string t = tok.text;
-				t.erase(0, t.find_first_not_of(" \t"));
-				t.erase(t.find_last_not_of(" \t") + 1);
+				std::string_view trimmed(tok.text);
+				while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t'))
+					trimmed.remove_prefix(1);
+				while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t'))
+					trimmed.remove_suffix(1);
+				std::string t(trimmed);
 				// Architecture renderers do not consistently use the dedicated
 				// Begin/EndMemoryOperand token types. x86 disassembly, for example,
 				// emits '[' and ']' as BraceToken values.
@@ -1093,7 +1227,8 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 					operands.push_back(t);
 					auto operandType = tok.type;
 					if (isResolvedPageOffset(
-					        bv, {func, bb->GetArchitecture(), line.addr}, line.tokens, tok))
+					        bv, layout, {func, bbArch.GetPtr(), line.addr}, line.tokens, tok,
+					        bbIsAarch64, &references))
 						operandType = AddressDisplayToken;
 					else if (tok.type == PossibleAddressToken
 					    || (tok.type == IntegerToken && memoryOperandDepth > 0))
@@ -1123,8 +1258,8 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 			}
 			if (mnemonic != "adrp")
 				for (uint64_t target : references)
-					addStringTarget(bv, target, referencedStrings);
-			size_t length = bv->GetInstructionLength(bb->GetArchitecture(), line.addr);
+					addStringTarget(bv, pointerSize, target, referencedStrings);
+			size_t length = bv->GetInstructionLength(bbArch.GetPtr(), line.addr);
 			// Matching consumes mnemonic and operand text. Raw bytes, instruction
 			// addresses, and per-instruction lengths were previously serialized but
 			// never read by a matching phase. Keep `length` locally for the byte-count
@@ -1181,15 +1316,21 @@ static json matchFunctionToJson(BinaryView* bv, Function* func, DisassemblySetti
 // the pool and the first exception is rethrown on the calling thread, where the
 // controller reports it as a matching failure.
 static std::optional<std::vector<json>> extractFunctionsInParallel(BinaryView* bv,
+    const ViewAddressLayout& layout,
     const std::vector<Ref<Function>>& functions, const FunctionStringMap& derivedStrings,
     Ref<BackgroundTask> task, const char* side)
 {
 	std::vector<json> extracted(functions.size());
+	if (functions.empty())
+		return extracted;
 	std::atomic<size_t> next {0}, done {0};
 	std::atomic<bool> cancelled {false};
-	std::mutex failureMutex;
+	std::mutex failureMutex, waitMutex;
+	std::condition_variable waitCv;
 	std::exception_ptr failure;
-	const unsigned workerCount = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+	const unsigned workerCount = std::clamp(
+	    static_cast<unsigned>(std::min<size_t>(std::thread::hardware_concurrency(), functions.size())),
+	    1u, 8u);
 	std::vector<std::thread> workers;
 	workers.reserve(workerCount);
 	auto joinAll = [&]() {
@@ -1206,16 +1347,25 @@ static std::optional<std::vector<json>> extractFunctionsInParallel(BinaryView* b
 					Ref<DisassemblySettings> settings = new DisassemblySettings();
 					for (size_t index = next++; index < functions.size() && !cancelled; index = next++)
 					{
-						extracted[index] = matchFunctionToJson(bv, functions[index], settings, derivedStrings);
-						done++;
+						extracted[index] = matchFunctionToJson(
+						    bv, layout, functions[index], settings, derivedStrings);
+						if (++done == functions.size())
+						{
+							std::lock_guard<std::mutex> lock(waitMutex);
+							waitCv.notify_one();
+						}
 					}
 				}
 				catch (...)
 				{
-					std::lock_guard<std::mutex> lock(failureMutex);
-					if (!failure)
-						failure = std::current_exception();
+					{
+						std::lock_guard<std::mutex> lock(failureMutex);
+						if (!failure)
+							failure = std::current_exception();
+					}
 					cancelled = true;
+					std::lock_guard<std::mutex> lock(waitMutex);
+					waitCv.notify_one();
 				}
 			});
 	}
@@ -1226,14 +1376,21 @@ static std::optional<std::vector<json>> extractFunctionsInParallel(BinaryView* b
 		joinAll();
 		throw;
 	}
-	while (done < functions.size() && !cancelled)
 	{
-		if (task && task->IsCancelled())
-			cancelled = true;
-		else if (task)
-			task->SetProgressText("Binja Diff: extracting binary " + std::string(side) + " ("
-			    + std::to_string(done.load()) + "/" + std::to_string(functions.size()) + ")");
-		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		std::unique_lock<std::mutex> lock(waitMutex);
+		while (done < functions.size() && !cancelled)
+		{
+			if (task && task->IsCancelled())
+			{
+				cancelled = true;
+				break;
+			}
+			if (task)
+				task->SetProgressText("Binja Diff: extracting binary " + std::string(side) + " ("
+				    + std::to_string(done.load()) + "/" + std::to_string(functions.size()) + ")");
+			waitCv.wait_for(lock, std::chrono::milliseconds(100),
+			    [&]() { return done.load() >= functions.size() || cancelled.load(); });
+		}
 	}
 	joinAll();
 	if (failure)
@@ -1401,9 +1558,10 @@ static std::optional<ExtractedBinary> extractBinaryForMatch(
 			g_analysisDrift.mark(collector.key());
 		}
 	}
+	ViewAddressLayout layout(bv.GetPtr());
 	FunctionStringMap derivedStrings = derivedStringReferences(bv);
 	std::vector<Ref<Function>> functionList = bv->GetAnalysisFunctionList();
-	auto extracted = extractFunctionsInParallel(bv, functionList, derivedStrings, task, side);
+	auto extracted = extractFunctionsInParallel(bv, layout, functionList, derivedStrings, task, side);
 	if (!extracted)
 		return std::nullopt;
 	std::vector<json> entries = std::move(*extracted);
@@ -1459,7 +1617,7 @@ static std::optional<ExtractedBinary> extractBinaryForMatch(
 					subset.push_back(currentList[index]);
 					indices.push_back(index);
 				}
-			auto result = extractFunctionsInParallel(bv, subset, derivedStrings, task, side);
+			auto result = extractFunctionsInParallel(bv, layout, subset, derivedStrings, task, side);
 			if (!result)
 				return false;
 			for (size_t item = 0; item < indices.size(); item++)
@@ -2093,7 +2251,7 @@ void DiffEngine::recordViewDigests(
 bool DiffEngine::functionsDifferFromExtraction(
     BinaryViewRef view, const std::set<uint64_t>& starts, uint64_t epoch)
 {
-	if (!view)
+	if (!view || starts.empty())
 		return false;
 	const ViewKey key = viewKey(view);
 	std::shared_ptr<const FunctionDigests> digests;
@@ -2124,6 +2282,7 @@ bool DiffEngine::functionsDifferFromExtraction(
 			return false;
 		recordViewDigests(key, epoch, digests);
 	}
+	const ViewAddressLayout layout(view.GetPtr());
 	const FunctionStringMap derivedStrings = derivedStringReferences(view);
 	Ref<DisassemblySettings> settings = new DisassemblySettings();
 	static const std::vector<std::string> absent;
@@ -2133,7 +2292,7 @@ bool DiffEngine::functionsDifferFromExtraction(
 		for (const auto& func : view->GetAnalysisFunctionsForAddress(start))
 			if (func->GetStart() == start)
 				current.push_back(entryTextDigest(dumpBinaryDerivedJson(
-				    matchFunctionToJson(view, func, settings, derivedStrings))));
+				    matchFunctionToJson(view, layout, func, settings, derivedStrings))));
 		std::sort(current.begin(), current.end());
 		auto recorded = digests->find(start);
 		if (current != (recorded == digests->end() ? absent : recorded->second))
@@ -2411,17 +2570,63 @@ FunctionMatchMapsRef DiffEngine::matchFunctionsRef(
 	return snapshot ? snapshot : std::make_shared<const FunctionMatchMaps>(std::move(maps));
 }
 
-static json functionToJson(const ExtractedFunction& f)
+// Serialize an ExtractedFunction directly from each block's already-encoded
+// `linesJson` instead of parsing every block's JSON back into an AST only to
+// re-serialize it immediately.
+static void appendFunctionJson(std::string& out, const ExtractedFunction& f)
 {
-	json blocks = json::array();
-	for (const auto& b : f.blocks)
+	out += "{\"level\":";
+	out += dumpBinaryDerivedJson(json(f.viewType.name.empty() ? "IL" : f.viewType.name));
+	out += ",\"entry\":";
+	out += std::to_string(f.entry);
+	out += ",\"blocks\":[";
+	for (size_t i = 0; i < f.blocks.size(); i++)
 	{
-		blocks.push_back({{"index", b.index},
-		    {"lines", json::parse(b.linesJson)},
-		    {"successors", b.successors}});
+		const auto& b = f.blocks[i];
+		if (i)
+			out.push_back(',');
+		out += "{\"index\":";
+		out += std::to_string(b.index);
+		out += ",\"lines\":";
+		out += b.linesJson;
+		out += ",\"successors\":[";
+		for (size_t s = 0; s < b.successors.size(); s++)
+		{
+			if (s)
+				out.push_back(',');
+			out += std::to_string(b.successors[s]);
+		}
+		out += "]}";
 	}
-	return {{"level", f.viewType.name.empty() ? "IL" : f.viewType.name},
-	    {"blocks", std::move(blocks)}, {"entry", f.entry}};
+	out += "]}";
+}
+
+// Keep only the entries of `full` whose keys actually appear in `needed`. For a
+// large binary with tens of thousands of matched functions, this avoids
+// serializing and deserializing megabytes of unused callee maps on every click.
+static json filteredStringMapJson(const std::map<std::string, std::string>& full,
+    const std::set<std::string>& needed)
+{
+	json out = json::object();
+	if (full.empty() || needed.empty())
+		return out;
+	for (const auto& key : needed)
+	{
+		auto it = full.find(key);
+		if (it != full.end())
+			out[it->first] = it->second;
+	}
+	return out;
+}
+
+static void collectFunctionReferencedKeys(const ExtractedFunction& a,
+    std::set<std::string>& symbols, std::set<std::string>& codeAddrs)
+{
+	for (const auto& block : a.blocks)
+	{
+		symbols.insert(block.symbolTokens.begin(), block.symbolTokens.end());
+		codeAddrs.insert(block.codeAddrTokens.begin(), block.codeAddrTokens.end());
+	}
 }
 
 static LineDiff lineDiffFromJson(const json& value)
@@ -2485,10 +2690,31 @@ std::optional<BlockDiffResult> DiffEngine::blockDiff(const ExtractedFunction& a,
 	}
 	catch (...)
 	{}
-	json request = {{"a", functionToJson(a)}, {"b", functionToJson(b)},
-	    {"rename_map", maps.renameMap}, {"addr_map", maps.addrMap},
-	    {"threshold", threshold}};
-	std::string response = call(m_blockDiff, dumpBinaryDerivedJson(request));
+	std::set<std::string> symbols, codeAddrs;
+	collectFunctionReferencedKeys(a, symbols, codeAddrs);
+	const std::string renameJson =
+	    dumpBinaryDerivedJson(filteredStringMapJson(maps.renameMap, symbols));
+	const std::string addrJson =
+	    dumpBinaryDerivedJson(filteredStringMapJson(maps.addrMap, codeAddrs));
+	size_t reserveBytes = renameJson.size() + addrJson.size() + 128;
+	for (const auto& block : a.blocks)
+		reserveBytes += block.linesJson.size() + 64;
+	for (const auto& block : b.blocks)
+		reserveBytes += block.linesJson.size() + 64;
+	std::string request;
+	request.reserve(reserveBytes);
+	request += "{\"a\":";
+	appendFunctionJson(request, a);
+	request += ",\"b\":";
+	appendFunctionJson(request, b);
+	request += ",\"rename_map\":";
+	request += renameJson;
+	request += ",\"addr_map\":";
+	request += addrJson;
+	request += ",\"threshold\":";
+	request += json(threshold).dump();
+	request.push_back('}');
+	std::string response = call(m_blockDiff, request);
 	if (response.empty())
 		return std::nullopt;
 
@@ -2554,13 +2780,22 @@ std::optional<LineDiff> DiffEngine::lineDiff(const ExtractedBlock& a, const Extr
 {
 	if (!available())
 		return std::nullopt;
-	json request = {
-	    {"a", {{"level", "IL"}, {"lines", json::parse(a.linesJson)}}},
-	    {"b", {{"level", "IL"}, {"lines", json::parse(b.linesJson)}}},
-	    {"rename_map", maps.renameMap},
-	    {"addr_map", maps.addrMap},
-	};
-	std::string response = call(m_ilDiff, dumpBinaryDerivedJson(request));
+	const std::string renameJson =
+	    dumpBinaryDerivedJson(filteredStringMapJson(maps.renameMap, a.symbolTokens));
+	const std::string addrJson =
+	    dumpBinaryDerivedJson(filteredStringMapJson(maps.addrMap, a.codeAddrTokens));
+	std::string request;
+	request.reserve(a.linesJson.size() + b.linesJson.size() + renameJson.size() + addrJson.size() + 96);
+	request += "{\"a\":{\"level\":\"IL\",\"lines\":";
+	request += a.linesJson;
+	request += "},\"b\":{\"level\":\"IL\",\"lines\":";
+	request += b.linesJson;
+	request += "},\"rename_map\":";
+	request += renameJson;
+	request += ",\"addr_map\":";
+	request += addrJson;
+	request.push_back('}');
+	std::string response = call(m_ilDiff, request);
 	if (response.empty())
 		return std::nullopt;
 	try
@@ -2596,11 +2831,13 @@ std::optional<double> DiffEngine::ilSimilarity(const ExtractedFunction& a, const
 		return lines;
 	};
 
+	std::set<std::string> symbols, codeAddrs;
+	collectFunctionReferencedKeys(a, symbols, codeAddrs);
 	json request = {
 	    {"a", {{"level", "IL"}, {"lines", concatLines(a)}}},
 	    {"b", {{"level", "IL"}, {"lines", concatLines(b)}}},
-	    {"rename_map", maps.renameMap},
-	    {"addr_map", maps.addrMap},
+	    {"rename_map", filteredStringMapJson(maps.renameMap, symbols)},
+	    {"addr_map", filteredStringMapJson(maps.addrMap, codeAddrs)},
 	};
 	std::string response = call(m_ilDiff, dumpBinaryDerivedJson(request));
 	if (response.empty())

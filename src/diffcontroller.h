@@ -155,11 +155,6 @@ class DiffController : public QObject, public BinaryNinja::BinaryDataNotificatio
 	bool isCandidatePane(DiffViewContainer* src, DiffViewContainer* partner) const;
 	DiffViewContainer* paneForFrame(ViewFrame* frame) const;
 	void applyOverlay(const bn_graph_diff::BlockDiffResult& result);
-	void highlightBlock(const bn_graph_diff::ExtractedFunction& f,
-	    const bn_graph_diff::ExtractedBlock& block, const BNHighlightColor& color);
-	void highlightLine(const bn_graph_diff::ExtractedFunction& f,
-	    const bn_graph_diff::ExtractedBlock& block, uint64_t addr, size_t instructionIndex,
-	    const BNHighlightColor& color);
 	std::optional<size_t> blockAtOffset(
 	    const bn_graph_diff::ExtractedFunction& f, uint64_t offset) const;
 

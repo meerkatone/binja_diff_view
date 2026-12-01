@@ -8,10 +8,12 @@
 
 #include <algorithm>
 #include <array>
-#include <iomanip>
+#include <cinttypes>
+#include <cstdio>
+#include <ostream>
 #include <set>
-#include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 #include "diskcache.h"
 #include "jsontext.h"
@@ -400,23 +402,36 @@ bool saveBytes(const std::string& path, const QByteArray& bytes, std::string* er
 	return true;
 }
 
+template <typename Visit>
+void visitScalarMetrics(Visit visit)
+{
+	visit("source_function_count", &CorpusPairMetrics::sourceFunctionCount);
+	visit("target_function_count", &CorpusPairMetrics::targetFunctionCount);
+	visit("source_instruction_count", &CorpusPairMetrics::sourceInstructionCount);
+	visit("target_instruction_count", &CorpusPairMetrics::targetInstructionCount);
+	visit("accepted_match_count", &CorpusPairMetrics::acceptedMatchCount);
+	visit("exact_match_count", &CorpusPairMetrics::exactMatchCount);
+	visit("changed_match_count", &CorpusPairMetrics::changedMatchCount);
+	visit("source_coverage", &CorpusPairMetrics::sourceCoverage);
+	visit("target_coverage", &CorpusPairMetrics::targetCoverage);
+	visit("instruction_coverage_source", &CorpusPairMetrics::instructionCoverageSource);
+	visit("instruction_coverage_target", &CorpusPairMetrics::instructionCoverageTarget);
+	visit("mean_similarity", &CorpusPairMetrics::meanSimilarity);
+	visit("median_similarity", &CorpusPairMetrics::medianSimilarity);
+	visit("mean_confidence", &CorpusPairMetrics::meanConfidence);
+	visit("source_only_instruction_count", &CorpusPairMetrics::sourceOnlyInstructionCount);
+	visit("target_only_instruction_count", &CorpusPairMetrics::targetOnlyInstructionCount);
+	visit("source_only_function_count", &CorpusPairMetrics::sourceOnlyFunctionCount);
+	visit("target_only_function_count", &CorpusPairMetrics::targetOnlyFunctionCount);
+}
+
 json metricsJson(const CorpusPairMetrics& metrics)
 {
-	return {{"source_function_count", metrics.sourceFunctionCount},
-	    {"target_function_count", metrics.targetFunctionCount},
-	    {"source_instruction_count", metrics.sourceInstructionCount},
-	    {"target_instruction_count", metrics.targetInstructionCount},
-	    {"accepted_match_count", metrics.acceptedMatchCount},
-	    {"exact_match_count", metrics.exactMatchCount},
-	    {"changed_match_count", metrics.changedMatchCount},
-	    {"source_coverage", metrics.sourceCoverage},
-	    {"target_coverage", metrics.targetCoverage},
-	    {"instruction_coverage_source", metrics.instructionCoverageSource},
-	    {"instruction_coverage_target", metrics.instructionCoverageTarget},
-	    {"mean_similarity", metrics.meanSimilarity},
-	    {"median_similarity", metrics.medianSimilarity},
-	    {"mean_confidence", metrics.meanConfidence},
-	    {"matches_by_method", metrics.matchesByMethod}};
+	json result = {{"matches_by_method", metrics.matchesByMethod}};
+	visitScalarMetrics([&](const char* name, auto member) {
+		result[name] = metrics.*member;
+	});
+	return result;
 }
 
 json linkJson(const FamilyLinkEvidence& link)
@@ -427,24 +442,25 @@ json linkJson(const FamilyLinkEvidence& link)
 	    {"content_match", link.contentMatch}};
 }
 
-std::string csvField(const std::string& value)
+void appendCsvField(std::string& row, std::string_view field)
 {
-	std::string escaped = value;
-	// Spreadsheet applications may evaluate even quoted CSV fields as formulas.
-	// Prefix untrusted text before quoting, including whitespace-prefixed formulas.
-	const size_t first = escaped.find_first_not_of(" \t\r\n");
-	if ((!escaped.empty() && (escaped.front() == '\t' || escaped.front() == '\r'
-	        || escaped.front() == '\n'))
-	    || (first != std::string::npos && std::string("=+-@").find(escaped[first])
-	        != std::string::npos))
-		escaped.insert(escaped.begin(), '\'');
-	size_t position = 0;
-	while ((position = escaped.find('"', position)) != std::string::npos)
+	row.push_back('"');
+	if (!field.empty())
 	{
-		escaped.insert(position, 1, '"');
-		position += 2;
+		// Quoting alone does not prevent spreadsheet formula evaluation.
+		const auto first = field.find_first_not_of(" \t\r\n");
+		if (field.front() == '\t' || field.front() == '\r' || field.front() == '\n'
+		    || (first != field.npos && std::string_view("=+-@").find(field[first]) != field.npos))
+			row.push_back('\'');
+		for (auto quote = field.find('"'); quote != field.npos; quote = field.find('"'))
+		{
+			row.append(field.substr(0, quote + 1));
+			row.push_back('"');
+			field.remove_prefix(quote + 1);
+		}
+		row.append(field);
 	}
-	return '"' + escaped + '"';
+	row.push_back('"');
 }
 
 }  // namespace
@@ -531,6 +547,7 @@ bool exportCorpusJson(const std::string& path, const CorpusManifest& manifest,
 		bool first = true;
 		for (const auto& [edge, pair] : pairs)
 		{
+			if (cancelled && cancelled()) throw std::runtime_error("Export cancelled");
 			json value = edgeJson(edge);
 			value["state"] = pair ? static_cast<int>(pair->state)
 			    : static_cast<int>(CorpusPairState::Queued);
@@ -584,82 +601,64 @@ bool exportCorpusCsv(const std::string& path, const CorpusManifest& manifest,
 		output << "record_type,source,target,source_address,target_address,source_name,target_name,"
 		          "family,binary,address,name,state,similarity,confidence,match_type,metric,"
 		          "raw_value,filtered_value,persistent_identity,error,evidence\n";
-		auto writeRow = [&output](const std::vector<std::string>& values) {
-			for (size_t index = 0; index < kColumns; index++)
+		using CsvRow = std::array<std::string, kColumns>;
+		std::string line;
+		CsvRow row;
+		auto writeRow = [&]() {
+			line.clear();
+			for (auto& field : row)
 			{
-				if (index)
-					output << ',';
-				output << csvField(index < values.size() ? values[index] : std::string());
+				if (!line.empty()) line.push_back(',');
+				appendCsvField(line, field);
+				field.clear();
 			}
-			output << '\n';
+			line.push_back('\n');
+			if (QByteArrayView(line).isValidUtf8())
+				output << line;
+			else
+				// Match JSON's handling of incomplete multibyte sequences exactly.
+				output << json::parse(dumpBinaryDerivedJson(line)).get<std::string>();
 		};
 		auto hex = [](uint64_t value) {
-			std::ostringstream stream;
-			stream << "0x" << std::hex << value;
-			return stream.str();
+			char buffer[24];
+			std::snprintf(buffer, sizeof(buffer), "0x%" PRIx64, value);
+			return std::string(buffer);
 		};
 		for (const auto& binary : manifest.binaries)
 		{
-			std::vector<std::string> row(kColumns);
 			row[0] = "binary";
 			row[8] = std::to_string(binary.id);
 			row[10] = binary.displayName;
 			row[18] = binary.persistentIdentity;
 			row[20] = binary.dirty ? "dirty or transient identity" : "clean saved identity";
-			writeRow(row);
+			writeRow();
 		}
-		auto writeMetric = [&writeRow](const CorpusEdgeKey& edge,
-		    const std::string& metric, double raw, double filtered) {
-			std::vector<std::string> row(kColumns);
+		auto writeMetric = [&](const CorpusEdgeKey& edge,
+		    const std::string& metric, auto raw, auto filtered) {
 			row[0] = "pair_metric";
 			row[1] = std::to_string(edge.source);
 			row[2] = std::to_string(edge.target);
 			row[15] = metric;
 			row[16] = std::to_string(raw);
 			row[17] = std::to_string(filtered);
-			writeRow(row);
+			writeRow();
 		};
 		for (const auto& [edge, pair] : pairs)
 		{
-			std::vector<std::string> row(kColumns);
+			if (cancelled && cancelled()) throw std::runtime_error("Export cancelled");
 			row[0] = "pair";
 			row[1] = std::to_string(edge.source);
 			row[2] = std::to_string(edge.target);
 			row[11] = std::to_string(pair ? static_cast<int>(pair->state) : 0);
 			row[19] = pair ? pair->error : std::string();
-			writeRow(row);
+			writeRow();
 			if (!pair)
 				continue;
 			const CorpusPairMetrics& raw = pair->rawMetrics;
 			const CorpusPairMetrics& filtered = pair->metrics;
-			writeMetric(edge, "source_function_count", raw.sourceFunctionCount,
-			    filtered.sourceFunctionCount);
-			writeMetric(edge, "target_function_count", raw.targetFunctionCount,
-			    filtered.targetFunctionCount);
-			writeMetric(edge, "source_instruction_count", raw.sourceInstructionCount,
-			    filtered.sourceInstructionCount);
-			writeMetric(edge, "target_instruction_count", raw.targetInstructionCount,
-			    filtered.targetInstructionCount);
-			writeMetric(edge, "accepted_match_count", raw.acceptedMatchCount,
-			    filtered.acceptedMatchCount);
-			writeMetric(edge, "exact_match_count", raw.exactMatchCount,
-			    filtered.exactMatchCount);
-			writeMetric(edge, "changed_match_count", raw.changedMatchCount,
-			    filtered.changedMatchCount);
-			writeMetric(edge, "source_coverage", raw.sourceCoverage, filtered.sourceCoverage);
-			writeMetric(edge, "target_coverage", raw.targetCoverage, filtered.targetCoverage);
-			writeMetric(edge, "instruction_coverage_source", raw.instructionCoverageSource,
-			    filtered.instructionCoverageSource);
-			writeMetric(edge, "instruction_coverage_target", raw.instructionCoverageTarget,
-			    filtered.instructionCoverageTarget);
-			writeMetric(edge, "mean_similarity", raw.meanSimilarity, filtered.meanSimilarity);
-			writeMetric(edge, "median_similarity", raw.medianSimilarity,
-			    filtered.medianSimilarity);
-			writeMetric(edge, "mean_confidence", raw.meanConfidence, filtered.meanConfidence);
-			writeMetric(edge, "source_only_instruction_count", raw.sourceOnlyInstructionCount,
-			    filtered.sourceOnlyInstructionCount);
-			writeMetric(edge, "target_only_instruction_count", raw.targetOnlyInstructionCount,
-			    filtered.targetOnlyInstructionCount);
+			visitScalarMetrics([&](const char* name, auto member) {
+				writeMetric(edge, name, raw.*member, filtered.*member);
+			});
 			std::set<std::string> methods;
 			for (const auto& [method, count] : raw.matchesByMethod)
 			{
@@ -679,20 +678,21 @@ bool exportCorpusCsv(const std::string& path, const CorpusManifest& manifest,
 		}
 		for (const auto& family : families)
 		{
+			if (cancelled && cancelled()) throw std::runtime_error("Export cancelled");
+			const std::string familyId = std::to_string(family.id);
+			const char* stateName = functionFamilyStateName(family.state);
 			for (const auto& [binary, occurrence] : family.members)
 			{
-				std::vector<std::string> row(kColumns);
 				row[0] = "occurrence";
-				row[7] = std::to_string(family.id);
+				row[7] = familyId;
 				row[8] = std::to_string(binary);
 				row[9] = hex(occurrence.address);
 				row[10] = occurrence.name;
-				row[11] = functionFamilyStateName(family.state);
-				writeRow(row);
+				row[11] = stateName;
+				writeRow();
 			}
 			for (const auto& link : family.acceptedLinks)
 			{
-				std::vector<std::string> row(kColumns);
 				row[0] = "accepted_link";
 				row[1] = std::to_string(link.origin.source);
 				row[2] = std::to_string(link.origin.target);
@@ -700,15 +700,14 @@ bool exportCorpusCsv(const std::string& path, const CorpusManifest& manifest,
 				row[4] = hex(link.target.address);
 				row[5] = link.source.name;
 				row[6] = link.target.name;
-				row[7] = std::to_string(family.id);
+				row[7] = familyId;
 				row[12] = std::to_string(link.similarity);
 				row[13] = std::to_string(link.confidence);
 				row[14] = link.matchType;
-				writeRow(row);
+				writeRow();
 			}
 			for (const auto& link : family.rejectedLinks)
 			{
-				std::vector<std::string> row(kColumns);
 				row[0] = "rejected_link";
 				row[1] = std::to_string(link.origin.source);
 				row[2] = std::to_string(link.origin.target);
@@ -716,26 +715,24 @@ bool exportCorpusCsv(const std::string& path, const CorpusManifest& manifest,
 				row[4] = hex(link.target.address);
 				row[5] = link.source.name;
 				row[6] = link.target.name;
-				row[7] = std::to_string(family.id);
+				row[7] = familyId;
 				row[12] = std::to_string(link.similarity);
 				row[13] = std::to_string(link.confidence);
 				row[14] = link.matchType;
-				writeRow(row);
+				writeRow();
 			}
 		}
 		if (manifest.patchSignature)
 		{
-			std::vector<std::string> row(kColumns);
 			row[0] = "patch_signature";
 			row[7] = std::to_string(manifest.patchSignature->family);
 			row[18] = manifest.patchSignature->vulnerableBinaryIdentity + " | "
 			    + manifest.patchSignature->fixedBinaryIdentity;
 			row[20] = dumpBinaryDerivedJson(patchSignatureJson(*manifest.patchSignature));
-			writeRow(row);
+			writeRow();
 		}
 		for (const auto& [binary, classification] : manifest.patchClassifications)
 		{
-			std::vector<std::string> row(kColumns);
 			row[0] = "patch_classification";
 			row[7] = std::to_string(manifest.patchSignature
 			    ? manifest.patchSignature->family : 0);
@@ -754,7 +751,7 @@ bool exportCorpusCsv(const std::string& path, const CorpusManifest& manifest,
 					row[20] += "; ";
 				row[20] += classification.evidence[index];
 			}
-			writeRow(row);
+			writeRow();
 		}
 	});
 }

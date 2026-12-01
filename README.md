@@ -331,7 +331,8 @@ For community catalog submission and release checks, see
 
 Authenticated ARM64 calls (`blraa`, `blrab`, `blraaz`, `blrabz`) participate in
 call recognition alongside `bl` and `blr`. Authenticated branches and returns
-remain distinct. The engine regression and all 12 CTest targets pass.
+remain distinct. The engine regression suite (128 Rust tests) and all 14 CTest
+unit targets pass.
 
 Names and token text that are not valid UTF-8 are shown and stored with the
 replacement character (U+FFFD) in place of each invalid sequence. Such text

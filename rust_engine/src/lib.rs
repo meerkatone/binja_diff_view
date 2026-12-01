@@ -216,8 +216,10 @@ impl BinaryDiffEngine {
         }
 
         let review_suggestions = suggestions::find_review_suggestions(
-            functions_a,
-            functions_b,
+            a.matching.functions(functions_a),
+            Some(a.matching.features()),
+            b.matching.functions(functions_b),
+            Some(b.matching.features()),
             &matches,
             &unmatched_a,
             &unmatched_b,

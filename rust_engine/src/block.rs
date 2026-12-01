@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::il::{
-    canonical_line, diff_il_lines_with_variables, semantic_similarity, variable_map_for_lines,
+    canonical_line, diff_il_lines_with_variables, semantic_similarity_keys, variable_map_for_lines,
     IlDiff, IlLine, VariableMap,
 };
 
@@ -178,28 +178,7 @@ fn prepare(
 /// LCS-based similarity over two canonical line lists (LCS / max len; empty vs
 /// empty is 1.0).
 fn line_similarity(a: &[String], b: &[String]) -> f64 {
-    let (n, m) = (a.len(), b.len());
-    if n == 0 && m == 0 {
-        return 1.0;
-    }
-    if n == 0 || m == 0 {
-        return 0.0;
-    }
-    let (rows, columns) = if m <= n { (a, b) } else { (b, a) };
-    let mut prev = vec![0usize; columns.len() + 1];
-    let mut cur = vec![0usize; columns.len() + 1];
-    for i in (0..rows.len()).rev() {
-        for j in (0..columns.len()).rev() {
-            cur[j] = if rows[i] == columns[j] {
-                prev[j + 1] + 1
-            } else {
-                prev[j].max(cur[j + 1])
-            };
-        }
-        std::mem::swap(&mut prev, &mut cur);
-        cur.fill(0);
-    }
-    prev[0] as f64 / n.max(m) as f64
+    semantic_similarity_keys(a, b)
 }
 
 /// A line LCS cannot contain more copies of a line than either input has.
@@ -527,19 +506,21 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
                 .collect()
         },
         || {
-            let all_lines_a: Vec<IlLine> = req
+            let keys_a: Vec<&str> = req
                 .a
                 .blocks
                 .iter()
-                .flat_map(|block| block.lines.iter().cloned())
+                .filter_map(|block| prep_a.get(&block.index))
+                .flat_map(|prep| prep.canon_lines.iter().map(String::as_str))
                 .collect();
-            let all_lines_b: Vec<IlLine> = req
+            let keys_b: Vec<&str> = req
                 .b
                 .blocks
                 .iter()
-                .flat_map(|block| block.lines.iter().cloned())
+                .filter_map(|block| prep_b.get(&block.index))
+                .flat_map(|prep| prep.canon_lines.iter().map(String::as_str))
                 .collect();
-            semantic_similarity(&all_lines_a, &all_lines_b, &req.rename_map, &req.addr_map)
+            semantic_similarity_keys(&keys_a, &keys_b)
         },
     );
 

@@ -1,13 +1,16 @@
-use crate::algorithms::DiffAlgorithms;
+use crate::algorithms::{DiffAlgorithms, FunctionFeatures};
 use crate::types::{FunctionInfo, FunctionMatch, MatchSuggestion};
 use anyhow::{bail, Result};
 use rustc_hash::FxHashMap;
 
 /// Offer a review hint when a still-unmatched pair has independent caller and
 /// callee witnesses. Hints never enter the match map or the security assessment.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn find_review_suggestions(
     functions_a: &[FunctionInfo],
+    features_a: Option<&[FunctionFeatures]>,
     functions_b: &[FunctionInfo],
+    features_b: Option<&[FunctionFeatures]>,
     matches: &[FunctionMatch],
     unmatched_a: &[FunctionInfo],
     unmatched_b: &[FunctionInfo],
@@ -90,7 +93,7 @@ pub(crate) fn find_review_suggestions(
         if source.instructions.len() < 5 {
             continue;
         }
-        let mut features_a = None;
+        let mut computed_features_a = None;
         for &caller_a in &source.callers {
             let Some(&(caller_b, caller_binding)) = witnesses_a.get(&caller_a) else {
                 continue;
@@ -102,6 +105,9 @@ pub(crate) fn find_review_suggestions(
                 continue;
             }
             let Some(&parent_a) = indices_a.get(&caller_a) else {
+                continue;
+            };
+            let Some(&parent_b) = indices_b.get(&caller_b) else {
                 continue;
             };
             if !functions_a[parent_a].callees.contains(&source.address) {
@@ -116,9 +122,7 @@ pub(crate) fn find_review_suggestions(
                 };
                 let target = &functions_b[target_index];
                 if target.instructions.len() < 5
-                    || !functions_b[indices_b[&caller_b]]
-                        .callees
-                        .contains(&target.address)
+                    || !functions_b[parent_b].callees.contains(&target.address)
                     || !coherent(source, target)
                 {
                     continue;
@@ -141,10 +145,20 @@ pub(crate) fn find_review_suggestions(
                 if !callee_witness {
                     continue;
                 }
-                let source_features =
-                    features_a.get_or_insert_with(|| DiffAlgorithms::function_features(source));
-                let features_b = DiffAlgorithms::function_features(target);
-                if DiffAlgorithms::instruction_content_overlap(source_features, &features_b)
+                let source_features: &FunctionFeatures = match features_a {
+                    Some(precomputed) => &precomputed[source_index],
+                    None => computed_features_a
+                        .get_or_insert_with(|| DiffAlgorithms::function_features(source)),
+                };
+                let computed_features_b;
+                let target_features: &FunctionFeatures = match features_b {
+                    Some(precomputed) => &precomputed[target_index],
+                    None => {
+                        computed_features_b = DiffAlgorithms::function_features(target);
+                        &computed_features_b
+                    }
+                };
+                if DiffAlgorithms::instruction_content_overlap(source_features, target_features)
                     < MIN_CONTENT_OVERLAP
                 {
                     continue;
@@ -153,7 +167,7 @@ pub(crate) fn find_review_suggestions(
                     source,
                     target,
                     source_features,
-                    &features_b,
+                    target_features,
                 );
                 candidates.insert((a_index, b_index), similarity);
             }
@@ -335,7 +349,9 @@ mod tests {
         );
         let hints = find_review_suggestions(
             &a,
+            None,
             &b,
+            None,
             &result.matched_functions,
             &result.unmatched_functions_a,
             &result.unmatched_functions_b,
@@ -367,7 +383,9 @@ mod tests {
         b.push(copy);
         let suggestions = find_review_suggestions(
             &a,
+            None,
             &b,
+            None,
             &result.matched_functions,
             &unmatched_a,
             &unmatched_b,
@@ -386,7 +404,9 @@ mod tests {
         }
         let suggestions = find_review_suggestions(
             &a,
+            None,
             &b,
+            None,
             &result.matched_functions,
             &result.unmatched_functions_a,
             &result.unmatched_functions_b,

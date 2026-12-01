@@ -524,14 +524,12 @@ std::vector<FunctionFamily> buildConstrainedFamilies(CorpusMode mode,
 		{
 			if (link.matchType != "Heuristic")
 				continue;
+			// `links` is already sorted by `strongerEvidence`, so the first link
+			// seen for each endpoint key is the strongest.
 			BestKey sourceKey {link.origin.source, link.origin.target, occurrenceKey(link.source)};
 			BestKey targetKey {link.origin.source, link.origin.target, occurrenceKey(link.target)};
-			auto sourceBest = bestFromSource.find(sourceKey);
-			if (sourceBest == bestFromSource.end() || strongerEvidence(link, sourceBest->second))
-				bestFromSource[sourceKey] = link;
-			auto targetBest = bestFromTarget.find(targetKey);
-			if (targetBest == bestFromTarget.end() || strongerEvidence(link, targetBest->second))
-				bestFromTarget[targetKey] = link;
+			bestFromSource.try_emplace(sourceKey, link);
+			bestFromTarget.try_emplace(targetKey, link);
 		}
 	}
 
@@ -562,11 +560,13 @@ std::vector<FunctionFamily> buildConstrainedFamilies(CorpusMode mode,
 			families[sourceIndex].acceptedLinks.push_back(link);
 			continue;
 		}
+		if (families[sourceIndex].members.size() < families[targetIndex].members.size())
+			std::swap(sourceIndex, targetIndex);
 		FunctionFamily& sourceFamily = families[sourceIndex];
 		FunctionFamily& targetFamily = families[targetIndex];
-		bool collision = std::any_of(sourceFamily.members.begin(), sourceFamily.members.end(),
-		    [&targetFamily](const auto& member) {
-			    return targetFamily.members.count(member.first) != 0;
+		bool collision = std::any_of(targetFamily.members.begin(), targetFamily.members.end(),
+		    [&sourceFamily](const auto& member) {
+			    return sourceFamily.members.count(member.first) != 0;
 		    });
 		if (collision)
 		{
@@ -581,15 +581,17 @@ std::vector<FunctionFamily> buildConstrainedFamilies(CorpusMode mode,
 
 		sourceFamily.acceptedLinks.push_back(link);
 		sourceFamily.acceptedLinks.insert(sourceFamily.acceptedLinks.end(),
-		    targetFamily.acceptedLinks.begin(), targetFamily.acceptedLinks.end());
+		    std::make_move_iterator(targetFamily.acceptedLinks.begin()),
+		    std::make_move_iterator(targetFamily.acceptedLinks.end()));
 		sourceFamily.rejectedLinks.insert(sourceFamily.rejectedLinks.end(),
-		    targetFamily.rejectedLinks.begin(), targetFamily.rejectedLinks.end());
+		    std::make_move_iterator(targetFamily.rejectedLinks.begin()),
+		    std::make_move_iterator(targetFamily.rejectedLinks.end()));
 		sourceFamily.ambiguous = sourceFamily.ambiguous || targetFamily.ambiguous;
 		sourceFamily.conflicting = sourceFamily.conflicting || targetFamily.conflicting;
-		for (const auto& [binary, occurrence] : targetFamily.members)
+		for (auto& [binary, occurrence] : targetFamily.members)
 		{
-			sourceFamily.members[binary] = occurrence;
 			familyFor[occurrenceKey(occurrence)] = sourceIndex;
+			sourceFamily.members.emplace(binary, std::move(occurrence));
 		}
 		targetFamily.members.clear();
 		targetFamily.acceptedLinks.clear();

@@ -295,6 +295,7 @@ void DiffController::unregisterPane(DiffViewContainer* pane)
 		auto it = m_observedViews.find(object);
 		if (it != m_observedViews.end() && --it->second.second == 0)
 		{
+			invalidateOverlayCache(it->second.first.GetPtr());
 			it->second.first->UnregisterNotification(this);
 			DiffEngine::instance().invalidateMatches(it->second.first);
 			m_observedViews.erase(it);
@@ -500,7 +501,10 @@ QString DiffController::prepareFunctionMatches(ViewFrame* frame)
 	DiffViewContainer* partner = findPartner(pane);
 	if (!partner)
 		return "The paired Binja Diff pane is not ready yet.";
-	auto cached = engine.cachedFunctionMatchesRef(pane->data(), partner->data());
+	const bool fromCandidate = isCandidatePane(pane, partner);
+	DiffViewContainer* baseline = fromCandidate ? partner : pane;
+	DiffViewContainer* candidate = fromCandidate ? pane : partner;
+	auto cached = engine.cachedFunctionMatchesRef(baseline->data(), candidate->data());
 	if (cached && cached->valid)
 		return "Function matches are ready.";
 	beginFunctionMatch(pane, partner);
@@ -1264,9 +1268,12 @@ QString DiffController::recompute(DiffViewContainer* src)
 	DiffViewContainer* partner = src ? findPartner(src) : nullptr;
 	if (!src || !partner)
 		return "No partner pane is available to recompute.";
-	invalidateOverlayCache(src->data());
-	invalidateOverlayCache(partner->data());
-	DiffEngine::instance().invalidateMatchPair(src->data(), partner->data());
+	const bool fromCandidate = isCandidatePane(src, partner);
+	DiffViewContainer* baseline = fromCandidate ? partner : src;
+	DiffViewContainer* candidate = fromCandidate ? src : partner;
+	invalidateOverlayCache(baseline->data());
+	invalidateOverlayCache(candidate->data());
+	DiffEngine::instance().invalidateMatchPair(baseline->data(), candidate->data());
 	return compute(src);
 }
 
@@ -1525,9 +1532,11 @@ QString DiffController::renderCurrentPair(DiffViewContainer* src, DiffViewContai
 
 	src->graphView()->refreshContents();
 	partner->graphView()->refreshContents();
-	if (View* current = src->frame()->getCurrentViewInterface(); current != src->getView())
+	if (View* current = src->frame() ? src->frame()->getCurrentViewInterface() : nullptr;
+	    current && current != src->getView())
 		current->refreshContents();
-	if (View* current = partner->frame()->getCurrentViewInterface(); current != partner->getView())
+	if (View* current = partner->frame() ? partner->frame()->getCurrentViewInterface() : nullptr;
+	    current && current != partner->getView())
 		current->refreshContents();
 
 	size_t changed = 0;
@@ -1598,53 +1607,82 @@ void DiffController::retrySelectedDiffWhenAnalysisSettles(
 	});
 }
 
-void DiffController::highlightBlock(const ExtractedFunction& f, const ExtractedBlock& block,
-    const BNHighlightColor& color)
-{
-	if (!f.function || !f.function->GetView())
-		return;
-	OverlayBlockKey key {reinterpret_cast<uintptr_t>(f.function->GetView()->GetObject()),
-	    f.function->GetStart(), block.firstAddr};
-	std::lock_guard<std::mutex> lock(m_overlayMutex);
-	m_blockColors[key] = color;
-	for (size_t i = 0; i < block.lineAddrs.size(); i++)
-	{
-		size_t instructionIndex = i < block.lineInstrIndices.size()
-		    ? block.lineInstrIndices[i] : i;
-		m_linearLineColors[{key.viewIdentity, key.functionStart,
-		    block.lineAddrs[i], instructionIndex}] = color;
-		auto fallbackKey = std::make_tuple(key.viewIdentity, key.functionStart, instructionIndex);
-		auto fallback = m_linearColorsByInstruction.find(fallbackKey);
-		if (fallback == m_linearColorsByInstruction.end()
-		    || block.lineAddrs[i] <= fallback->second.first)
-			m_linearColorsByInstruction[fallbackKey] = {block.lineAddrs[i], color};
-	}
-}
-
-void DiffController::highlightLine(const ExtractedFunction& f, const ExtractedBlock& block,
-    uint64_t addr, size_t instructionIndex, const BNHighlightColor& color)
-{
-	if (!f.function || !f.function->GetView())
-		return;
-	OverlayLineKey key {reinterpret_cast<uintptr_t>(f.function->GetView()->GetObject()),
-	    f.function->GetStart(), block.firstAddr, addr, instructionIndex};
-	std::lock_guard<std::mutex> lock(m_overlayMutex);
-	m_lineColors[key] = color;
-	m_linearLineColors[{key.viewIdentity, key.functionStart, addr, instructionIndex}] = color;
-	auto fallbackKey = std::make_tuple(key.viewIdentity, key.functionStart, instructionIndex);
-	auto fallback = m_linearColorsByInstruction.find(fallbackKey);
-	if (fallback == m_linearColorsByInstruction.end() || addr <= fallback->second.first)
-		m_linearColorsByInstruction[fallbackKey] = {addr, color};
-}
-
 void DiffController::applyOverlay(const BlockDiffResult& result)
 {
-	if (!m_funcA || !m_funcB)
+	if (!m_funcA || !m_funcB || !m_funcA->function || !m_funcB->function)
+		return;
+	const Ref<BinaryView> viewA = m_funcA->function->GetView();
+	const Ref<BinaryView> viewB = m_funcB->function->GetView();
+	if (!viewA || !viewB)
 		return;
 	const ExtractedFunction& funcA = *m_funcA;
 	const ExtractedFunction& funcB = *m_funcB;
 	DiffEngine& engine = DiffEngine::instance();
+	const DiffPalette palette = diffPalette();
 	m_changes.clear();
+
+	const uintptr_t identityA = reinterpret_cast<uintptr_t>(viewA->GetObject());
+	const uintptr_t identityB = reinterpret_cast<uintptr_t>(viewB->GetObject());
+	const uint64_t funcStartA = funcA.function->GetStart();
+	const uint64_t funcStartB = funcB.function->GetStart();
+
+	// Resolve any legacy fallback line diffs before acquiring the overlay lock,
+	// then publish every color and emphasis entry atomically under one lock.
+	std::map<std::pair<size_t, size_t>, LineDiff> fallbackLineDiffs;
+	for (const auto& p : result.pairs)
+	{
+		if (p.status != BlockStatus::Changed || p.a >= funcA.blocks.size()
+		    || p.b >= funcB.blocks.size())
+			continue;
+		if (result.lineDiffs.find({p.a, p.b}) != result.lineDiffs.end())
+			continue;
+		if (auto diff = engine.lineDiff(funcA.blocks[p.a], funcB.blocks[p.b], *m_matchMaps))
+			fallbackLineDiffs.emplace(std::make_pair(p.a, p.b), std::move(*diff));
+	}
+
+	std::lock_guard<std::mutex> lock(m_overlayMutex);
+	auto putBlockColor = [&](uintptr_t identity, uint64_t funcStart, const ExtractedBlock& block,
+	                         const BNHighlightColor& color) {
+		m_blockColors[{identity, funcStart, block.firstAddr}] = color;
+		for (size_t i = 0; i < block.lineAddrs.size(); i++)
+		{
+			size_t instructionIndex = i < block.lineInstrIndices.size()
+			    ? block.lineInstrIndices[i] : i;
+			m_linearLineColors[{identity, funcStart, block.lineAddrs[i], instructionIndex}] = color;
+			auto fallbackKey = std::make_tuple(identity, funcStart, instructionIndex);
+			auto fallback = m_linearColorsByInstruction.find(fallbackKey);
+			if (fallback == m_linearColorsByInstruction.end()
+			    || block.lineAddrs[i] <= fallback->second.first)
+				m_linearColorsByInstruction[fallbackKey] = {block.lineAddrs[i], color};
+		}
+	};
+	auto putLineColor = [&](uintptr_t identity, uint64_t funcStart, const ExtractedBlock& block,
+	                        uint64_t addr, size_t instructionIndex, const BNHighlightColor& color) {
+		m_lineColors[{identity, funcStart, block.firstAddr, addr, instructionIndex}] = color;
+		m_linearLineColors[{identity, funcStart, addr, instructionIndex}] = color;
+		auto fallbackKey = std::make_tuple(identity, funcStart, instructionIndex);
+		auto fallback = m_linearColorsByInstruction.find(fallbackKey);
+		if (fallback == m_linearColorsByInstruction.end() || addr <= fallback->second.first)
+			m_linearColorsByInstruction[fallbackKey] = {addr, color};
+	};
+	auto putEmphasis = [&](uintptr_t identity, uint64_t funcStart, const ExtractedBlock& block,
+	                       const std::vector<TokenSpan>& spans, size_t lineIdx) {
+		if (!std::any_of(spans.begin(), spans.end(),
+		        [](const TokenSpan& span) { return span.changed; }))
+			return;
+		LineEmphasis e;
+		e.spans = spans;
+		e.lineAddress = lineIdx < block.lineAddrs.size() ? block.lineAddrs[lineIdx] : 0;
+		e.instructionIndex = lineIdx < block.lineInstrIndices.size()
+		    ? block.lineInstrIndices[lineIdx] : lineIdx;
+		m_linearEmphasis[{identity, funcStart, e.lineAddress, e.instructionIndex}] = e;
+		m_lineEmphasis[{identity, funcStart, block.firstAddr, e.lineAddress, e.instructionIndex}] = e;
+		auto fallbackKey = std::make_tuple(identity, funcStart, e.instructionIndex);
+		auto fallback = m_linearEmphasisByInstruction.find(fallbackKey);
+		if (fallback == m_linearEmphasisByInstruction.end()
+		    || e.lineAddress <= fallback->second.first)
+			m_linearEmphasisByInstruction[fallbackKey] = {e.lineAddress, std::move(e)};
+	};
 
 	for (const auto& p : result.pairs)
 	{
@@ -1657,39 +1695,24 @@ void DiffController::applyOverlay(const BlockDiffResult& result)
 		case BlockStatus::Equal:
 			break;
 		case BlockStatus::Cosmetic:
-			highlightBlock(funcA, blockA, diffPalette().cosmetic);
-			highlightBlock(funcB, blockB, diffPalette().cosmetic);
+			putBlockColor(identityA, funcStartA, blockA, palette.cosmetic);
+			putBlockColor(identityB, funcStartB, blockB, palette.cosmetic);
 			break;
 		case BlockStatus::Changed:
 		{
-			highlightBlock(funcA, blockA, diffPalette().changed);
-			highlightBlock(funcB, blockB, diffPalette().changed);
+			putBlockColor(identityA, funcStartA, blockA, palette.changed);
+			putBlockColor(identityB, funcStartB, blockB, palette.changed);
 			m_changes.push_back({blockA.firstAddr, blockB.firstAddr});
 
-			// The block endpoint normally includes line/token detail for every
-			// changed pair. Retain the legacy call only as an ABI fallback.
-			std::optional<LineDiff> fallbackLines;
 			const LineDiff* lines = nullptr;
-			auto preparedLines = result.lineDiffs.find({p.a, p.b});
-			if (preparedLines != result.lineDiffs.end())
+			if (auto preparedLines = result.lineDiffs.find({p.a, p.b});
+			    preparedLines != result.lineDiffs.end())
 				lines = &preparedLines->second;
-			else
-			{
-				fallbackLines = engine.lineDiff(blockA, blockB, *m_matchMaps);
-				if (fallbackLines)
-					lines = &*fallbackLines;
-			}
+			else if (auto fallback = fallbackLineDiffs.find({p.a, p.b});
+			    fallback != fallbackLineDiffs.end())
+				lines = &fallback->second;
 			if (!lines)
 				break;
-			auto spanEmphasis = [](const std::vector<TokenSpan>& spans) {
-				LineEmphasis e;
-				e.spans = spans;
-				return e;
-			};
-			OverlayBlockKey keyA {reinterpret_cast<uintptr_t>(funcA.function->GetView()->GetObject()),
-			    funcA.function->GetStart(), blockA.firstAddr};
-			OverlayBlockKey keyB {reinterpret_cast<uintptr_t>(funcB.function->GetView()->GetObject()),
-			    funcB.function->GetStart(), blockB.firstAddr};
 			size_t ia = 0, ib = 0;
 			for (const DiffLine& l : lines->lines)
 			{
@@ -1704,53 +1727,17 @@ void DiffController::applyOverlay(const BlockDiffResult& result)
 				{
 					bool replace = l.op == LineOp::Replace;
 					if (ia < blockA.lineAddrs.size())
-						highlightLine(funcA, blockA, blockA.lineAddrs[ia],
+						putLineColor(identityA, funcStartA, blockA, blockA.lineAddrs[ia],
 						    ia < blockA.lineInstrIndices.size() ? blockA.lineInstrIndices[ia] : ia,
-						    replace ? diffPalette().removed : diffPalette().cosmetic);
+						    replace ? palette.removed : palette.cosmetic);
 					if (ib < blockB.lineAddrs.size())
-						highlightLine(funcB, blockB, blockB.lineAddrs[ib],
+						putLineColor(identityB, funcStartB, blockB, blockB.lineAddrs[ib],
 						    ib < blockB.lineInstrIndices.size() ? blockB.lineInstrIndices[ib] : ib,
-						    replace ? diffPalette().added : diffPalette().cosmetic);
+						    replace ? palette.added : palette.cosmetic);
 					if (replace)
 					{
-						LineEmphasis ea = spanEmphasis(l.aSpans);
-						if (std::any_of(ea.spans.begin(), ea.spans.end(),
-						        [](const TokenSpan& span) { return span.changed; }))
-						{
-							ea.lineAddress = ia < blockA.lineAddrs.size() ? blockA.lineAddrs[ia] : 0;
-							ea.instructionIndex = ia < blockA.lineInstrIndices.size()
-							    ? blockA.lineInstrIndices[ia] : ia;
-							std::lock_guard<std::mutex> lock(m_overlayMutex);
-							m_linearEmphasis[{keyA.viewIdentity, keyA.functionStart,
-							    ea.lineAddress, ea.instructionIndex}] = ea;
-							m_lineEmphasis[{keyA.viewIdentity, keyA.functionStart, keyA.blockStart,
-							    ea.lineAddress, ea.instructionIndex}] = ea;
-							auto fallbackKey = std::make_tuple(
-							    keyA.viewIdentity, keyA.functionStart, ea.instructionIndex);
-							auto fallback = m_linearEmphasisByInstruction.find(fallbackKey);
-							if (fallback == m_linearEmphasisByInstruction.end()
-							    || ea.lineAddress <= fallback->second.first)
-								m_linearEmphasisByInstruction[fallbackKey] = {ea.lineAddress, ea};
-						}
-						LineEmphasis eb = spanEmphasis(l.bSpans);
-						if (std::any_of(eb.spans.begin(), eb.spans.end(),
-						        [](const TokenSpan& span) { return span.changed; }))
-						{
-							eb.lineAddress = ib < blockB.lineAddrs.size() ? blockB.lineAddrs[ib] : 0;
-							eb.instructionIndex = ib < blockB.lineInstrIndices.size()
-							    ? blockB.lineInstrIndices[ib] : ib;
-							std::lock_guard<std::mutex> lock(m_overlayMutex);
-							m_linearEmphasis[{keyB.viewIdentity, keyB.functionStart,
-							    eb.lineAddress, eb.instructionIndex}] = eb;
-							m_lineEmphasis[{keyB.viewIdentity, keyB.functionStart, keyB.blockStart,
-							    eb.lineAddress, eb.instructionIndex}] = eb;
-							auto fallbackKey = std::make_tuple(
-							    keyB.viewIdentity, keyB.functionStart, eb.instructionIndex);
-							auto fallback = m_linearEmphasisByInstruction.find(fallbackKey);
-							if (fallback == m_linearEmphasisByInstruction.end()
-							    || eb.lineAddress <= fallback->second.first)
-								m_linearEmphasisByInstruction[fallbackKey] = {eb.lineAddress, eb};
-						}
+						putEmphasis(identityA, funcStartA, blockA, l.aSpans, ia);
+						putEmphasis(identityB, funcStartB, blockB, l.bSpans, ib);
 					}
 					ia++;
 					ib++;
@@ -1758,18 +1745,16 @@ void DiffController::applyOverlay(const BlockDiffResult& result)
 				}
 				case LineOp::Delete:
 					if (ia < blockA.lineAddrs.size())
-						highlightLine(
-						    funcA, blockA, blockA.lineAddrs[ia],
+						putLineColor(identityA, funcStartA, blockA, blockA.lineAddrs[ia],
 						    ia < blockA.lineInstrIndices.size() ? blockA.lineInstrIndices[ia] : ia,
-						    diffPalette().removed);
+						    palette.removed);
 					ia++;
 					break;
 				case LineOp::Insert:
 					if (ib < blockB.lineAddrs.size())
-						highlightLine(
-						    funcB, blockB, blockB.lineAddrs[ib],
+						putLineColor(identityB, funcStartB, blockB, blockB.lineAddrs[ib],
 						    ib < blockB.lineInstrIndices.size() ? blockB.lineInstrIndices[ib] : ib,
-						    diffPalette().added);
+						    palette.added);
 					ib++;
 					break;
 				}
@@ -1782,14 +1767,14 @@ void DiffController::applyOverlay(const BlockDiffResult& result)
 	{
 		if (i >= funcA.blocks.size())
 			continue;
-		highlightBlock(funcA, funcA.blocks[i], diffPalette().removed);
+		putBlockColor(identityA, funcStartA, funcA.blocks[i], palette.removed);
 		m_changes.push_back({funcA.blocks[i].firstAddr, std::nullopt});
 	}
 	for (size_t i : result.onlyB)
 	{
 		if (i >= funcB.blocks.size())
 			continue;
-		highlightBlock(funcB, funcB.blocks[i], diffPalette().added);
+		putBlockColor(identityB, funcStartB, funcB.blocks[i], palette.added);
 		m_changes.push_back({std::nullopt, funcB.blocks[i].firstAddr});
 	}
 
@@ -1915,8 +1900,8 @@ void DiffController::clear()
 			m_paneA->setSimilarityLabel("");
 			m_paneA->setDiffActive(false);
 			m_paneA->graphView()->refreshContents();
-			if (View* current = m_paneA->frame()->getCurrentViewInterface();
-			    current != m_paneA->getView())
+			if (View* current = m_paneA->frame() ? m_paneA->frame()->getCurrentViewInterface() : nullptr;
+			    current && current != m_paneA->getView())
 				current->refreshContents();
 		}
 		if (m_panes.count(m_paneB))
@@ -1924,8 +1909,8 @@ void DiffController::clear()
 			m_paneB->setSimilarityLabel("");
 			m_paneB->setDiffActive(false);
 			m_paneB->graphView()->refreshContents();
-			if (View* current = m_paneB->frame()->getCurrentViewInterface();
-			    current != m_paneB->getView())
+			if (View* current = m_paneB->frame() ? m_paneB->frame()->getCurrentViewInterface() : nullptr;
+			    current && current != m_paneB->getView())
 				current->refreshContents();
 		}
 	}
@@ -2025,14 +2010,25 @@ void DiffController::syncTimerTick()
 	if (typeA != m_lastTypeA || typeB != m_lastTypeB)
 	{
 		DiffViewContainer* changedPane = (typeA != m_lastTypeA) ? m_paneA : m_paneB;
-		m_lastTypeA = typeA;
-		m_lastTypeB = typeB;
+		const FunctionViewType newType = (changedPane == m_paneA) ? typeA : typeB;
+		DiffViewContainer* otherPane = (changedPane == m_paneA) ? m_paneB : m_paneA;
+		m_lastTypeA = newType;
+		m_lastTypeB = newType;
 		if (typeA != typeB)
 		{
 			m_syncing = true;
+			m_ilSyncing = true;
+			if (otherPane && m_panes.count(otherPane))
+			{
+				otherPane->graphView()->setILViewType(newType);
+				otherPane->graphView()->refreshContents();
+				otherPane->setILLabel(ilDisplayName(newType));
+				emit ilViewTypeUpdated(otherPane->frame(), ilDisplayName(newType));
+			}
 			DiffViewContainer* recomputeFrom =
 			    (changedPane == m_paneB && m_panes.count(m_paneA)) ? m_paneA : changedPane;
 			changedPane->setStatus(compute(recomputeFrom));
+			m_ilSyncing = false;
 			m_syncing = false;
 			return;
 		}

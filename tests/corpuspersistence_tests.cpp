@@ -131,6 +131,14 @@ int main()
 	pair->state = CorpusPairState::Complete;
 	pair->rawMetrics.sourceCoverage = 0.75;
 	pair->metrics.sourceCoverage = 0.5;
+	pair->rawMetrics.sourceOnlyFunctionCount = 17;
+	pair->metrics.sourceOnlyFunctionCount = 5;
+	pair->rawMetrics.targetOnlyFunctionCount = 11;
+	pair->metrics.targetOnlyFunctionCount = 3;
+	pair->rawMetrics.sourceOnlyInstructionCount = 75;
+	pair->metrics.sourceOnlyInstructionCount = 41;
+	pair->rawMetrics.targetOnlyInstructionCount = 23;
+	pair->metrics.targetOnlyInstructionCount = 7;
 	pair->rawMetrics.matchesByMethod["Exact"] = 3;
 	pair->metrics.matchesByMethod["Exact"] = 2;
 	FunctionFamily family;
@@ -156,6 +164,8 @@ int main()
 	check(csvContents.contains("patch_signature"));
 	check(csvContents.contains("fixed_message"));
 	check(csvContents.contains("source_coverage"));
+	check(csvContents.contains(R"("source_only_function_count","17","5")"));
+	check(csvContents.contains(R"("target_only_function_count","11","3")"));
 	QFile exportedJson(QString::fromStdString(jsonPath));
 	check(exportedJson.open(QIODevice::ReadOnly));
 	const auto jsonContents = exportedJson.readAll();
@@ -164,6 +174,12 @@ int main()
 	check(parsed.at("families")[0].at("members").size() == 3);
 	check(parsed.at("families")[0].at("accepted_links").size() == 1);
 	check(parsed.at("pair_results")[0].at("raw_metrics").at("source_coverage") == 0.75);
+	const auto& raw = parsed.at("pair_results")[0].at("raw_metrics");
+	const auto& filtered = parsed.at("pair_results")[0].at("filtered_metrics");
+	check(raw.at("source_only_function_count") == 17 && filtered.at("source_only_function_count") == 5);
+	check(raw.at("target_only_function_count") == 11 && filtered.at("target_only_function_count") == 3);
+	check(raw.at("source_only_instruction_count") == 75 && filtered.at("source_only_instruction_count") == 41);
+	check(raw.at("target_only_instruction_count") == 23 && filtered.at("target_only_instruction_count") == 7);
 	exportedJson.close();
 	csv.close();
 	// Fail after buffered output has begun; the prior destination must survive
@@ -232,6 +248,11 @@ int main()
 		std::string malformedCsv = temporary.filePath("malformed.csv").toStdString();
 		check(exportCorpusJson(malformedJson, malformedManifest, pairs, {malformedFamily}, &error));
 		check(exportCorpusCsv(malformedCsv, malformedManifest, pairs, {malformedFamily}, &error));
+		QFile malformedCsvFile(QString::fromStdString(malformedCsv));
+		check(malformedCsvFile.open(QIODevice::ReadOnly));
+		auto csvText = malformedCsvFile.readAll();
+		check(csvText.isValidUtf8());
+		check(csvText.contains(QByteArray::fromStdString("\"" + replaced + "\"")));
 		QFile malformedExport(QString::fromStdString(malformedJson));
 		check(malformedExport.open(QIODevice::ReadOnly));
 		auto malformedParsed = nlohmann::json::parse(

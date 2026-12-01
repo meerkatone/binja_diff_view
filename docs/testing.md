@@ -28,6 +28,7 @@ cmake --build build --target \
   binja_diff_corpus_scheduler_tests \
   binja_diff_weighted_cache_tests binja_diff_disk_cache_tests \
   binja_diff_shared_result_cache_tests binja_diff_keyed_work_gate_tests \
+  binja_diff_extraction_settling_tests \
   binja_diff_token_emphasis_tests binja_diff_json_text_tests
 ctest --test-dir build -L unit --output-on-failure
 ```
@@ -302,8 +303,22 @@ run that case in a fresh process for each library:
 
 Process memory includes Python, JSON, and the result payload; it is broader than
 the alignment's auxiliary storage. Rust regressions separately check marked
-generated-local renumbering and cross-block alias changes, including inline
-token spans and distinct numeric suffixes.
+generated-local renumbering, cross-block alias changes (including inline token
+spans and distinct numeric suffixes), exhaustive LCS/similarity parity against
+naive DP, non-reciprocal incremental context pruning, and CSV formula/statistics
+edge cases.
+
+Latest Apple Silicon release benchmark medians against the `v0.1.10` (`8ac2c1d`)
+baseline, with bit-for-bit identical result SHA-256 digests on every case:
+
+| Benchmark | Case | `v0.1.10` median | Current median | Speedup |
+| --- | --- | --- | --- | --- |
+| `benchmark_snapshots.py` (10×200, 45 pairs) | JSON / prepared | 382.5 ms | 355.6 ms / 211.1 ms | 1.08× / 1.81× |
+| `benchmark_neighbor_refinement.py` (1,000 fns) | sparse call chain | 1,336.9 ms | 185.1 ms | 7.2× |
+| `benchmark_block_pruning.py` | equal / unrelated | 12.04 ms / 15.75 ms | 0.78 ms / 3.91 ms | 15.4× / 4.0× |
+| `benchmark_il_alignment.py` | equal / shifted | 16.57 ms / 16.38 ms | 1.13 ms / 4.13 ms | 14.6× / 4.0× |
+| `benchmark_il_alignment.py` | unrelated-skew / token-shifted | 58.07 ms / 0.54 ms | 19.87 ms / 0.29 ms | 2.9× / 1.8× |
+| `binja_diff_export_benchmark` (20,000 families) | JSON / CSV | — | 174.7 ms / 33.7 ms | — |
 
 Store generated replay responses, detailed summaries, and benchmark runs under
 `build/`. They remain local and ignored by Git.

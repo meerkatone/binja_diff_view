@@ -95,12 +95,14 @@ struct ResultRow
 	QColor background;
 	int kind = MatchedRow;
 	uint64_t addressA = 0, addressB = 0;
+	uint64_t bytesA = 0, bytesB = 0;
 	QString searchText, matchType, anchorEvidence;
 	double similarity = -1.0, confidence = -1.0, ambiguityMargin = -1.0;
 	double cfg = 0.0, basicBlock = 0.0, instruction = 0.0;
 	double edge = 0.0, name = 0.0, call = 0.0;
 	double securityScore = 0.0, securityDirectScore = 0.0;
 	QString securityState, securityEvidence, securityCounterEvidence;
+	bool securityRelevant = false;
 };
 
 class ResultModel final : public QAbstractTableModel
@@ -195,12 +197,45 @@ class ResultProxyModel final : public QSortFilterProxyModel
 		setSortRole(SortRole);
 		setDynamicSortFilter(false);
 	}
-	void setCriteria(QString query, QString filter, bool changedOnly, bool ambiguousOnly)
+	void setCriteria(QString query, const QString& filter, bool changedOnly, bool ambiguousOnly)
 	{
 		m_changedOnly = changedOnly;
 		m_ambiguousOnly = ambiguousOnly;
 		m_query = std::move(query);
-		m_filter = std::move(filter);
+		m_matchAlgorithm.clear();
+		if (filter == "Changed matches")
+			m_filterKind = FilterKind::Changed;
+		else if (filter == "Byte size changed")
+			m_filterKind = FilterKind::ByteSizeChanged;
+		else if (filter == "Bytes decreased (A > B)")
+			m_filterKind = FilterKind::BytesDecreased;
+		else if (filter == "Bytes increased (A < B)")
+			m_filterKind = FilterKind::BytesIncreased;
+		else if (filter == "Cosmetic matches")
+			m_filterKind = FilterKind::Cosmetic;
+		else if (filter == "Low confidence")
+			m_filterKind = FilterKind::LowConfidence;
+		else if (filter == "Ambiguous matches")
+			m_filterKind = FilterKind::Ambiguous;
+		else if (filter == "Security: strong")
+			m_filterKind = FilterKind::SecurityStrong;
+		else if (filter == "Security: relevant")
+			m_filterKind = FilterKind::SecurityRelevant;
+		else if (filter == "Matched")
+			m_filterKind = FilterKind::Matched;
+		else if (filter == "Unmatched")
+			m_filterKind = FilterKind::Unmatched;
+		else if (filter == "Unmatched A")
+			m_filterKind = FilterKind::UnmatchedA;
+		else if (filter == "Unmatched B")
+			m_filterKind = FilterKind::UnmatchedB;
+		else if (filter.startsWith("Match: "))
+		{
+			m_filterKind = FilterKind::MatchAlgorithm;
+			m_matchAlgorithm = filter.mid(7);
+		}
+		else
+			m_filterKind = FilterKind::All;
 		beginFilterChange();
 		endFilterChange();
 	}
@@ -208,66 +243,97 @@ class ResultProxyModel final : public QSortFilterProxyModel
   protected:
 	bool lessThan(const QModelIndex& left, const QModelIndex& right) const override
 	{
-		QVariant a = left.data(SortRole);
-		QVariant b = right.data(SortRole);
-		if (a.isValid() && b.isValid())
-			return a.toDouble() < b.toDouble();
-		return QString::localeAwareCompare(
-		    left.data(Qt::DisplayRole).toString(), right.data(Qt::DisplayRole).toString()) < 0;
+		const auto* model = static_cast<const ResultModel*>(sourceModel());
+		if (!model)
+			return false;
+		const auto& rows = model->rows();
+		const int leftRow = left.row();
+		const int rightRow = right.row();
+		const int column = left.column();
+		if (leftRow < 0 || rightRow < 0 || column < 0 || column >= ColumnCount
+		    || static_cast<size_t>(leftRow) >= rows.size()
+		    || static_cast<size_t>(rightRow) >= rows.size())
+			return false;
+		const ResultRow& a = rows[static_cast<size_t>(leftRow)];
+		const ResultRow& b = rows[static_cast<size_t>(rightRow)];
+		const size_t col = static_cast<size_t>(column);
+		if (a.hasSort[col] && b.hasSort[col])
+			return a.sort[col] < b.sort[col];
+		return QString::localeAwareCompare(a.text[col], b.text[col]) < 0;
 	}
 
-	bool filterAcceptsRow(int sourceRow, const QModelIndex& sourceParent) const override
+	bool filterAcceptsRow(int sourceRow, const QModelIndex&) const override
 	{
-		QModelIndex index = sourceModel()->index(sourceRow, StateColumn, sourceParent);
-		int kind = index.data(RowKindRole).toInt();
-		double confidence = index.data(ConfidenceRole).toDouble();
-		double ambiguityMargin = index.data(AmbiguityRole).toDouble();
-		QString securityState = index.data(SecurityStateRole).toString();
-		double securityDirectScore = index.data(SecurityDirectScoreRole).toDouble();
-		QString algorithm = index.data(MatchTypeRole).toString();
-		QString state = index.data(Qt::DisplayRole).toString();
-		bool visible = m_query.isEmpty() || index.data(SearchTextRole).toString().contains(m_query);
-		if (m_filter == "Changed matches")
-			visible = visible && kind == MatchedRow && state == "Changed";
-		else if (m_filter == "Byte size changed" || m_filter == "Bytes decreased (A > B)"
-		    || m_filter == "Bytes increased (A < B)")
+		const auto* model = static_cast<const ResultModel*>(sourceModel());
+		if (!model || sourceRow < 0 || static_cast<size_t>(sourceRow) >= model->rows().size())
+			return false;
+		const ResultRow& row = model->rows()[static_cast<size_t>(sourceRow)];
+		const int kind = row.kind;
+		const QString& state = row.text[StateColumn];
+		if (m_changedOnly && !(kind == MatchedRow && state == "Changed"))
+			return false;
+		if (m_ambiguousOnly && !(kind == MatchedRow && row.ambiguityMargin < 0.01))
+			return false;
+		if (!m_query.isEmpty() && !row.searchText.contains(m_query))
+			return false;
+		switch (m_filterKind)
 		{
-			QModelIndex bytesA = sourceModel()->index(sourceRow, BytesAColumn, sourceParent);
-			QModelIndex bytesB = sourceModel()->index(sourceRow, BytesBColumn, sourceParent);
-			visible = visible && kind == MatchedRow
-			    && (m_filter == "Bytes decreased (A > B)"
-                    ? bytesA.data(SortRole).toULongLong() > bytesB.data(SortRole).toULongLong()
-                    : m_filter == "Bytes increased (A < B)"
-                        ? bytesA.data(SortRole).toULongLong() < bytesB.data(SortRole).toULongLong()
-                        : bytesA.data(SortRole).toULongLong() != bytesB.data(SortRole).toULongLong());
+		case FilterKind::All:
+			return true;
+		case FilterKind::Changed:
+			return kind == MatchedRow && state == "Changed";
+		case FilterKind::ByteSizeChanged:
+			return kind == MatchedRow && row.bytesA != row.bytesB;
+		case FilterKind::BytesDecreased:
+			return kind == MatchedRow && row.bytesA > row.bytesB;
+		case FilterKind::BytesIncreased:
+			return kind == MatchedRow && row.bytesA < row.bytesB;
+		case FilterKind::Cosmetic:
+			return kind == MatchedRow && state == "Cosmetic";
+		case FilterKind::LowConfidence:
+			return kind == MatchedRow && row.confidence < 0.85;
+		case FilterKind::Ambiguous:
+			return kind == MatchedRow && row.ambiguityMargin < 0.01;
+		case FilterKind::SecurityStrong:
+			return row.securityState == "Strong";
+		case FilterKind::SecurityRelevant:
+			return row.securityRelevant;
+		case FilterKind::Matched:
+			return kind == MatchedRow;
+		case FilterKind::Unmatched:
+			return kind != MatchedRow;
+		case FilterKind::UnmatchedA:
+			return kind == UnmatchedARow;
+		case FilterKind::UnmatchedB:
+			return kind == UnmatchedBRow;
+		case FilterKind::MatchAlgorithm:
+			return kind == MatchedRow && row.matchType == m_matchAlgorithm;
 		}
-		else if (m_filter == "Cosmetic matches")
-			visible = visible && kind == MatchedRow && state == "Cosmetic";
-		else if (m_filter == "Low confidence")
-			visible = visible && kind == MatchedRow && confidence < 0.85;
-		else if (m_filter == "Ambiguous matches")
-			visible = visible && kind == MatchedRow && ambiguityMargin < 0.01;
-		else if (m_filter == "Security: strong")
-			visible = visible && securityState == "Strong";
-		else if (m_filter == "Security: relevant")
-			visible = visible && securityAssessmentIsRelevant(
-			    securityState.toStdString(), securityDirectScore, index.data(SecurityScoreRole).toDouble());
-		else if (m_filter == "Matched")
-			visible = visible && kind == MatchedRow;
-		else if (m_filter == "Unmatched")
-			visible = visible && kind != MatchedRow;
-		else if (m_filter == "Unmatched A")
-			visible = visible && kind == UnmatchedARow;
-		else if (m_filter == "Unmatched B")
-			visible = visible && kind == UnmatchedBRow;
-		else if (m_filter.startsWith("Match: "))
-			visible = visible && kind == MatchedRow && algorithm == m_filter.mid(7);
-		return visible && (!m_changedOnly || (kind == MatchedRow && state == "Changed"))
-		    && (!m_ambiguousOnly || (kind == MatchedRow && ambiguityMargin < 0.01));
+		return true;
 	}
 
   private:
-	QString m_query, m_filter;
+	enum class FilterKind
+	{
+		All,
+		Changed,
+		ByteSizeChanged,
+		BytesDecreased,
+		BytesIncreased,
+		Cosmetic,
+		LowConfidence,
+		Ambiguous,
+		SecurityStrong,
+		SecurityRelevant,
+		Matched,
+		Unmatched,
+		UnmatchedA,
+		UnmatchedB,
+		MatchAlgorithm
+	};
+
+	QString m_query, m_matchAlgorithm;
+	FilterKind m_filterKind = FilterKind::All;
 	bool m_changedOnly = false, m_ambiguousOnly = false;
 };
 
@@ -641,6 +707,8 @@ void DiffResultsPanel::refresh()
 		row.securityState = QString::fromStdString(match.securityState);
 		row.securityScore = match.securityScore;
 		row.securityDirectScore = match.securityDirectScore;
+		row.securityRelevant = securityAssessmentIsRelevant(
+		    match.securityState, match.securityDirectScore, match.securityScore);
 		row.securityEvidence = QString::fromStdString(
 		    [&match]() {
 			    std::string joined;
@@ -674,6 +742,8 @@ void DiffResultsPanel::refresh()
 		row.kind = MatchedRow;
 		row.addressA = match.a.address;
 		row.addressB = match.b.address;
+		row.bytesA = match.a.size;
+		row.bytesB = match.b.size;
 		row.matchType = QString::fromStdString(match.matchType);
 		row.similarity = match.similarity;
 		row.confidence = match.confidence;
@@ -720,6 +790,8 @@ void DiffResultsPanel::refresh()
 		row.securityState = QString::fromStdString(function.securityState);
 		row.securityScore = function.securityScore;
 		row.securityDirectScore = function.securityDirectScore;
+		row.securityRelevant = securityAssessmentIsRelevant(
+		    function.securityState, function.securityDirectScore, function.securityScore);
 		QStringList evidence;
 		for (const auto& item : function.securityEvidence)
 			evidence << QString::fromStdString(item);
@@ -734,12 +806,19 @@ void DiffResultsPanel::refresh()
 		    QString::number(static_cast<qulonglong>(function.size));
 		row.kind = sideA ? UnmatchedARow : UnmatchedBRow;
 		if (sideA)
+		{
 			row.addressA = function.address;
+			row.bytesA = function.size;
+		}
 		else
+		{
 			row.addressB = function.address;
+			row.bytesB = function.size;
+		}
 		row.matchType = "Unmatched";
 		row.searchText = QString("%1 %2 unmatched %3 %4 %5")
-		    .arg(functionLabel(function, displayNames), QString::fromStdString(function.name),
+		    .arg(row.text[sideA ? FunctionAColumn : FunctionBColumn],
+		        QString::fromStdString(function.name),
 		        row.securityState, row.securityEvidence, row.anchorEvidence)
 		    .toLower();
 		setNumeric(row, SimilarityColumn, -1.0);
@@ -825,8 +904,9 @@ void DiffResultsPanel::applyFilter()
 {
 	QString query = m_search->text().trimmed().toLower();
 	QString filter = m_filter->currentText();
-	static_cast<ResultProxyModel*>(m_proxy)->setCriteria(std::move(query), std::move(filter),
+	static_cast<ResultProxyModel*>(m_proxy)->setCriteria(std::move(query), filter,
 	    m_changedOnly->isChecked(), m_ambiguousOnly->isChecked());
+	updateSelectionDetails();
 }
 
 void DiffResultsPanel::updateSelectionDetails()
@@ -948,7 +1028,18 @@ void DiffResultsPanel::showContextMenu(const QPoint& position)
 	}
 	QMenu menu(m_tree);
 	bool hasSelectedMatches = !matchedAddresses(false).empty();
-	bool hasVisibleMatches = !matchedAddresses(true).empty();
+	bool hasVisibleMatches = false;
+	const auto& rows = static_cast<const ResultModel*>(m_model)->rows();
+	for (int row = 0, count = m_proxy->rowCount(); row < count; ++row)
+	{
+		const int sourceRow = m_proxy->mapToSource(m_proxy->index(row, StateColumn)).row();
+		if (sourceRow >= 0 && static_cast<size_t>(sourceRow) < rows.size()
+		    && rows[static_cast<size_t>(sourceRow)].kind == MatchedRow)
+		{
+			hasVisibleMatches = true;
+			break;
+		}
+	}
 	auto unmatchedPair = selectedUnmatchedPair();
 	bool busy = DiffController::instance().symbolPortRunning();
 	auto* pairAToB = menu.addAction("Port selected unmatched pair symbol A → B…");

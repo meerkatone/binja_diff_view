@@ -20,6 +20,7 @@ void DiffRenderLayer::ApplyToFlowGraph(Ref<FlowGraph> graph)
 	// controller's ephemeral overlay model. This does not mutate BN analysis
 	// highlights and vanishes as soon as the graph is refreshed after Clear.
 	RenderLayer::ApplyToFlowGraph(graph);
+	DiffController& controller = DiffController::instance();
 	for (const auto& node : graph->GetNodes())
 	{
 		Ref<BasicBlock> block = node->GetBasicBlock();
@@ -27,13 +28,15 @@ void DiffRenderLayer::ApplyToFlowGraph(Ref<FlowGraph> graph)
 		if (!block || lines.empty())
 			continue;
 		Ref<Function> func = block->GetFunction();
-		if (!func || !func->GetView())
+		if (!func)
 			continue;
-		if (auto blockStart = DiffController::instance().overlayBlockStart(
-		        func->GetView(), func->GetStart(), lines))
+		Ref<BinaryView> view = func->GetView();
+		if (!view)
+			continue;
+		const uint64_t funcStart = func->GetStart();
+		if (auto blockStart = controller.overlayBlockStart(view, funcStart, lines))
 		{
-			if (auto color = DiffController::instance().colorForBlock(
-			        func->GetView(), func->GetStart(), *blockStart))
+			if (auto color = controller.colorForBlock(view, funcStart, *blockStart))
 				node->SetHighlight(*color);
 		}
 	}
@@ -42,16 +45,19 @@ void DiffRenderLayer::ApplyToFlowGraph(Ref<FlowGraph> graph)
 void DiffRenderLayer::ApplyToHighLevelILBody(
     Ref<Function> function, std::vector<LinearDisassemblyLine>& lines)
 {
-	if (!function || !function->GetView())
+	if (!function)
 		return;
+	Ref<BinaryView> view = function->GetView();
+	if (!view)
+		return;
+	const uint64_t funcStart = function->GetStart();
+	DiffController& controller = DiffController::instance();
 	for (auto& linearLine : lines)
 	{
 		auto& line = linearLine.contents;
-		if (auto color = DiffController::instance().colorForLinearLine(
-		        function->GetView(), function->GetStart(), line.addr, line.instrIndex))
+		if (auto color = controller.colorForLinearLine(view, funcStart, line.addr, line.instrIndex))
 			line.highlight = *color;
-		if (auto emphasis = DiffController::instance().emphasisForLinearLine(
-		        function->GetView(), function->GetStart(), line.addr, line.instrIndex))
+		if (auto emphasis = controller.emphasisForLinearLine(view, funcStart, line.addr, line.instrIndex))
 			bn_graph_diff::applyTokenEmphasis(line, emphasis->spans);
 	}
 }
@@ -70,27 +76,30 @@ void DiffRenderLayer::apply(Ref<BasicBlock> block, std::vector<DisassemblyTextLi
 	if (!block || lines.empty())
 		return;
 	Ref<Function> func = block->GetFunction();
-	if (!func || !func->GetView())
+	if (!func)
 		return;
-	auto blockStart = DiffController::instance().overlayBlockStart(
-	    func->GetView(), func->GetStart(), lines);
+	Ref<BinaryView> view = func->GetView();
+	if (!view)
+		return;
+	const uint64_t funcStart = func->GetStart();
+	DiffController& controller = DiffController::instance();
+	auto blockStart = controller.overlayBlockStart(view, funcStart, lines);
 	if (!blockStart)
 		return;
-	auto blockColor = DiffController::instance().colorForBlock(
-	    func->GetView(), func->GetStart(), *blockStart);
+	auto blockColor = controller.colorForBlock(view, funcStart, *blockStart);
 	for (size_t lineIndex = 0; lineIndex < lines.size(); lineIndex++)
 	{
 		auto& line = lines[lineIndex];
 		if (!hasVisibleText(line))
 			continue;
-		if (auto lineColor = DiffController::instance().colorForLine(
-		        func->GetView(), func->GetStart(), *blockStart, line.addr, line.instrIndex))
+		if (auto lineColor = controller.colorForLine(
+		        view, funcStart, *blockStart, line.addr, line.instrIndex))
 			line.highlight = *lineColor;
 		else if (blockColor)
 			line.highlight = *blockColor;
 
-		if (auto emphasis = DiffController::instance().emphasisForLine(
-		        func->GetView(), func->GetStart(), *blockStart, line.addr, line.instrIndex))
+		if (auto emphasis = controller.emphasisForLine(
+		        view, funcStart, *blockStart, line.addr, line.instrIndex))
 			bn_graph_diff::applyTokenEmphasis(line, emphasis->spans);
 	}
 }

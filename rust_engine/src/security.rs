@@ -7,12 +7,14 @@
 //! propagate again.
 
 use crate::algorithms::{
-    callee_rename_map, is_call_mnemonic, normalized_instruction_content, with_renamed_callees,
+    callee_rename_map, is_call_mnemonic, normalized_instruction_content_with_context,
+    with_renamed_callees,
 };
 use crate::types::{
     ContentMatch, FunctionInfo, FunctionMatch, SecurityAssessment, SecurityFacts,
     SecurityRelevanceState,
 };
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
 
@@ -279,13 +281,9 @@ fn instruction_key(function: &FunctionInfo) -> Vec<String> {
         .instructions
         .iter()
         .map(|instruction| {
-            let mut operation = instruction.clone();
-            for (i, operand) in operation.operands.iter_mut().enumerate() {
-                if contextual_operand(instruction, i) {
-                    *operand = "<context>".into();
-                }
-            }
-            normalized_instruction_content(&operation)
+            normalized_instruction_content_with_context(instruction, |i| {
+                contextual_operand(instruction, i)
+            })
         })
         .collect()
 }
@@ -405,15 +403,15 @@ fn direct_node(
         ("added", &added_instructions),
         ("removed", &removed_instructions),
     ] {
+        let mut labels = BTreeSet::new();
         for instruction in instructions {
-            let mut labels = BTreeSet::new();
             observe_instruction(&mut facts, &mut labels, instruction);
-            evidence.extend(
-                labels
-                    .into_iter()
-                    .map(|label| format!("{direction}: {label}")),
-            );
         }
+        evidence.extend(
+            labels
+                .into_iter()
+                .map(|label| format!("{direction}: {label}")),
+        );
     }
     let direct_facts = facts.clone();
     // A bounds check added in front of an unchanged copy is the usual memory-
@@ -431,18 +429,22 @@ fn direct_node(
         evidence.insert("added guard in a function with an existing memory operation".into());
     }
     // Strings describe context, not verified operations or trust boundaries.
-    for string in &added_strings {
+    if !added_strings.is_empty() {
         let mut labels = BTreeSet::new();
-        observe(&mut facts, &mut labels, string, 1);
+        for string in &added_strings {
+            observe(&mut facts, &mut labels, string, 1);
+        }
         evidence.extend(
             labels
                 .into_iter()
                 .map(|label| format!("added string context: {label}")),
         );
     }
-    for string in removed_strings {
+    if !removed_strings.is_empty() {
         let mut labels = BTreeSet::new();
-        observe(&mut facts, &mut labels, string, 1);
+        for string in removed_strings {
+            observe(&mut facts, &mut labels, string, 1);
+        }
         evidence.extend(
             labels
                 .into_iter()
@@ -609,24 +611,27 @@ pub fn assess_diff(
     let matched_b: FxHashSet<_> = matches.iter().map(|item| item.function_b.address).collect();
     // A renamed callee is the same call; only a changed target is evidence.
     let renames = callee_rename_map(matches, functions_a, functions_b);
-    let mut nodes = Vec::new();
-    for (index, item) in matches.iter().enumerate() {
-        if item.content_match != ContentMatch::Changed {
-            continue;
-        }
-        if let (Some(before), Some(after)) = (
-            by_a.get(&item.function_a.address),
-            by_b.get(&item.function_b.address),
-        ) {
+    let mut nodes: Vec<Node> = matches
+        .par_iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            if item.content_match != ContentMatch::Changed {
+                return None;
+            }
+            let (before, after) = (
+                by_a.get(&item.function_a.address)?,
+                by_b.get(&item.function_b.address)?,
+            );
             let before = with_renamed_callees(before, &renames);
-            nodes.push(direct_node(Some(&before), after, Some(index)));
-        }
-    }
-    for function in functions_b {
-        if !matched_b.contains(&function.address) {
-            nodes.push(direct_node(None, function, None));
-        }
-    }
+            Some(direct_node(Some(&before), after, Some(index)))
+        })
+        .collect();
+    let added_nodes: Vec<Node> = functions_b
+        .par_iter()
+        .filter(|function| !matched_b.contains(&function.address))
+        .map(|function| direct_node(None, function, None))
+        .collect();
+    nodes.extend(added_nodes);
 
     let node_by_address: FxHashMap<_, _> = nodes
         .iter()
@@ -680,26 +685,26 @@ pub fn assess_diff(
         }
     }
 
-    let mut removed = FxHashMap::default();
-    for function in functions_a {
-        if matched_a.contains(&function.address) {
-            continue;
-        }
-        let empty = FunctionInfo {
-            address: function.address,
-            name: function.name.clone(),
-            ..Default::default()
-        };
-        let node = direct_node(Some(function), &empty, None);
-        let mut value = assessment(&node);
-        if value.state != SecurityRelevanceState::Unknown {
-            value.state = SecurityRelevanceState::Conflicting;
-            value.counter_evidence.push(
-                "function was removed; the direction of the security effect is uncertain".into(),
-            );
-        }
-        removed.insert(function.address, value);
-    }
+    let removed: FxHashMap<u64, SecurityAssessment> = functions_a
+        .par_iter()
+        .filter(|function| !matched_a.contains(&function.address))
+        .map(|function| {
+            let empty = FunctionInfo {
+                address: function.address,
+                name: function.name.clone(),
+                ..Default::default()
+            };
+            let node = direct_node(Some(function), &empty, None);
+            let mut value = assessment(&node);
+            if value.state != SecurityRelevanceState::Unknown {
+                value.state = SecurityRelevanceState::Conflicting;
+                value.counter_evidence.push(
+                    "function was removed; the direction of the security effect is uncertain".into(),
+                );
+            }
+            (function.address, value)
+        })
+        .collect();
     DiffSecurityAssessments { added, removed }
 }
 

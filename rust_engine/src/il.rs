@@ -12,8 +12,53 @@
 //! line via `InstructionTextToken`; this module is pure and testable without
 //! Binary Ninja.
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Map two string slices onto dense `u32` identifiers (100% collision-free) so
+/// O(n*m) LCS loops compare 4-byte integers instead of dereferencing Strings.
+/// Returns `(ids_a, ids_b, unique_a)` where every ID in `ids_a` is `< unique_a`.
+fn intern_str_slices<'a, S: AsRef<str>>(a: &'a [S], b: &'a [S]) -> (Vec<u32>, Vec<u32>, u32) {
+    let mut table: FxHashMap<&'a str, u32> = FxHashMap::default();
+    table.reserve((a.len() + b.len()).min(4096));
+    let mut next_id = 0u32;
+    let ids_a = a
+        .iter()
+        .map(|s| {
+            *table.entry(s.as_ref()).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            })
+        })
+        .collect();
+    let unique_a = next_id;
+    let ids_b = b
+        .iter()
+        .map(|s| {
+            *table.entry(s.as_ref()).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            })
+        })
+        .collect();
+    (ids_a, ids_b, unique_a)
+}
 
 pub(crate) type VariableMap = HashMap<String, String>;
 
@@ -150,8 +195,9 @@ fn generated_variable_key(tok: &IlToken) -> Option<String> {
 }
 
 fn is_variable_token(tok: &IlToken) -> bool {
-    let kind = tok.kind.to_ascii_lowercase();
-    kind.contains("variable") || kind.contains("localvar") || kind.contains("stackvar")
+    contains_ascii_ignore_case(&tok.kind, "variable")
+        || contains_ascii_ignore_case(&tok.kind, "localvar")
+        || contains_ascii_ignore_case(&tok.kind, "stackvar")
 }
 
 pub(crate) fn variable_map_for_lines<'a>(
@@ -208,15 +254,18 @@ enum TokenRole {
 }
 
 fn is_branch_label_kind(kind: &str) -> bool {
-    kind.contains("gotolabel") || kind.contains("integer") || kind.contains("possiblevalue")
+    contains_ascii_ignore_case(kind, "gotolabel")
+        || contains_ascii_ignore_case(kind, "integer")
+        || contains_ascii_ignore_case(kind, "possiblevalue")
 }
 
 fn ends_with_control_target_marker(text: &str) -> bool {
-    let text = text.trim().to_ascii_lowercase();
-    text.ends_with("goto")
-        || text.ends_with("then")
-        || text.ends_with("else")
-        || text.ends_with("=>")
+    let text = text.trim();
+    let ends = |suffix: &str| {
+        text.len() >= suffix.len()
+            && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    };
+    ends("goto") || ends("then") || ends("else") || ends("=>")
 }
 
 /// Identify graph-local labels and their rendered addresses from token
@@ -227,12 +276,25 @@ fn ends_with_control_target_marker(text: &str) -> bool {
 fn token_roles(line: &IlLine) -> Vec<TokenRole> {
     let mut roles = vec![TokenRole::Normal; line.tokens.len()];
     for (index, token) in line.tokens.iter().enumerate() {
-        let kind = token.kind.to_ascii_lowercase();
-        if kind.contains("gotolabel") {
+        let kind = token.kind.as_str();
+        if contains_ascii_ignore_case(kind, "gotolabel") {
             roles[index] = TokenRole::BranchLabel;
             continue;
         }
-        if !is_branch_label_kind(&kind) {
+        if contains_ascii_ignore_case(kind, "coderelative")
+            || contains_ascii_ignore_case(kind, "codeaddress")
+        {
+            let rendered_after_at = line.tokens[..index]
+                .iter()
+                .rev()
+                .find(|candidate| !candidate.text.trim().is_empty())
+                .is_some_and(|candidate| candidate.text.contains('@'));
+            if rendered_after_at {
+                roles[index] = TokenRole::BranchAddress;
+            }
+            continue;
+        }
+        if !is_branch_label_kind(kind) {
             continue;
         }
 
@@ -247,21 +309,6 @@ fn token_roles(line: &IlLine) -> Vec<TokenRole> {
             .is_some_and(|candidate| candidate.text.contains('@'));
         if preceded_by_control || followed_by_at {
             roles[index] = TokenRole::BranchLabel;
-        }
-    }
-
-    for (index, token) in line.tokens.iter().enumerate() {
-        let kind = token.kind.to_ascii_lowercase();
-        if !(kind.contains("coderelative") || kind.contains("codeaddress")) {
-            continue;
-        }
-        let rendered_after_at = line.tokens[..index]
-            .iter()
-            .rev()
-            .find(|candidate| !candidate.text.trim().is_empty())
-            .is_some_and(|candidate| candidate.text.contains('@'));
-        if rendered_after_at {
-            roles[index] = TokenRole::BranchAddress;
         }
     }
     roles
@@ -297,19 +344,21 @@ fn canonical_token(
 ) -> String {
     // Binary Ninja InstructionTextToken type names are matched case-insensitively
     // and loosely (contains) so LLIL/MLIL/HLIL variants all collapse correctly.
-    let kind = tok.kind.to_ascii_lowercase();
+    let kind = tok.kind.as_str();
     if is_variable_token(tok) {
         return canonical_variable(tok, variable_map);
     }
     // Binary Ninja numbers goto labels within each rendered graph. Inserting
     // one block can renumber every later target without changing the target
     // relationship represented by the CFG.
-    if role == TokenRole::BranchLabel || kind.contains("gotolabel") {
+    if role == TokenRole::BranchLabel || contains_ascii_ignore_case(kind, "gotolabel") {
         return "GOTO_LABEL".to_string();
     }
     // Constants are semantic. In particular, bounds and bit masks are common
     // patch-diff signals and must not be normalized away.
-    if kind.contains("integer") || kind.contains("possiblevalue") || kind.contains("floatingpoint")
+    if contains_ascii_ignore_case(kind, "integer")
+        || contains_ascii_ignore_case(kind, "possiblevalue")
+        || contains_ascii_ignore_case(kind, "floatingpoint")
     {
         return format!("CONST:{}", tok.text.trim().to_ascii_lowercase());
     }
@@ -317,7 +366,9 @@ fn canonical_token(
     // target surfaces as a real change. A matched callee that merely relocated
     // is resolved through addr_map to its B-side address so it normalizes equal.
     // Data/global addresses relocate unpredictably and are collapsed to ADDR.
-    if kind.contains("coderelative") || kind.contains("codeaddress") {
+    if contains_ascii_ignore_case(kind, "coderelative")
+        || contains_ascii_ignore_case(kind, "codeaddress")
+    {
         if role == TokenRole::BranchAddress {
             return "GOTO_ADDRESS".to_string();
         }
@@ -325,22 +376,23 @@ fn canonical_token(
         let resolved = addr_map.get(text).map(String::as_str).unwrap_or(text);
         return resolved.to_string();
     }
-    if kind.contains("address") {
+    if contains_ascii_ignore_case(kind, "address") {
         return "ADDR".to_string();
     }
-    if kind.contains("symbol") || kind.contains("import") || kind.contains("indirect") {
+    if contains_ascii_ignore_case(kind, "symbol")
+        || contains_ascii_ignore_case(kind, "import")
+        || contains_ascii_ignore_case(kind, "indirect")
+    {
         // Callers apply this A-to-B map only while canonicalizing side A.
         // Function rename evidence must not rewrite a same-named data symbol.
-        let resolved = if kind.contains("data") {
-            tok.text.clone()
+        let is_data = contains_ascii_ignore_case(kind, "data");
+        let resolved: &str = if is_data {
+            &tok.text
         } else {
-            rename_map
-                .get(&tok.text)
-                .cloned()
-                .unwrap_or_else(|| tok.text.clone())
+            rename_map.get(&tok.text).map_or(tok.text.as_str(), String::as_str)
         };
-        if kind.contains("data") {
-            if let Some(class) = generated_data_symbol_class(&resolved) {
+        if is_data {
+            if let Some(class) = generated_data_symbol_class(resolved) {
                 return format!("SYM:{class}");
             }
         }
@@ -348,10 +400,10 @@ fn canonical_token(
         // data symbols. Do not do this for arbitrary symbols: AES_128 and
         // AES_256, for example, are meaningfully different.
         let normalized =
-            if kind.contains("data") && (resolved.starts_with("__") || resolved.contains('@')) {
-                strip_generated_dup_suffix(&resolved)
+            if is_data && (resolved.starts_with("__") || resolved.contains('@')) {
+                strip_generated_dup_suffix(resolved)
             } else {
-                &resolved
+                resolved
             };
         return format!("SYM:{normalized}");
     }
@@ -419,9 +471,9 @@ enum Aligned {
 /// Choosing the smallest split on ties mirrors the full matrix backtracker's
 /// preference for advancing A when the two remaining LCS lengths are equal.
 fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
-    fn prefix_lengths<T: Eq>(a: &[T], b: &[T]) -> Vec<usize> {
-        let mut previous = vec![0usize; b.len() + 1];
-        let mut current = vec![0usize; b.len() + 1];
+    fn prefix_lengths<T: Eq>(a: &[T], b: &[T]) -> Vec<u32> {
+        let mut previous = vec![0u32; b.len() + 1];
+        let mut current = vec![0u32; b.len() + 1];
         for left in a {
             for (j, right) in b.iter().enumerate() {
                 current[j + 1] = if left == right {
@@ -436,9 +488,9 @@ fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
         previous
     }
 
-    fn suffix_lengths<T: Eq>(a: &[T], b: &[T]) -> Vec<usize> {
-        let mut previous = vec![0usize; b.len() + 1];
-        let mut current = vec![0usize; b.len() + 1];
+    fn suffix_lengths<T: Eq>(a: &[T], b: &[T]) -> Vec<u32> {
+        let mut previous = vec![0u32; b.len() + 1];
+        let mut current = vec![0u32; b.len() + 1];
         for left in a.iter().rev() {
             for j in (0..b.len()).rev() {
                 current[j] = if left == &b[j] {
@@ -460,6 +512,17 @@ fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
         offset_b: usize,
         out: &mut Vec<(usize, usize)>,
     ) {
+        // Consume any leading matching prefix immediately: the full-matrix
+        // backtracker always pairs `a[0] == b[0]` before branching.
+        let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+        for k in 0..prefix {
+            out.push((offset_a + k, offset_b + k));
+        }
+        let a = &a[prefix..];
+        let b = &b[prefix..];
+        let offset_a = offset_a + prefix;
+        let offset_b = offset_b + prefix;
+
         if a.is_empty() || b.is_empty() {
             return;
         }
@@ -471,13 +534,17 @@ fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
         }
 
         let middle = a.len() / 2;
-        let split = {
+        let (split, best_len) = {
             let left = prefix_lengths(&a[..middle], b);
             let right = suffix_lengths(&a[middle..], b);
-            (0..=b.len())
+            let best_j = (0..=b.len())
                 .max_by_key(|&j| (left[j] + right[j], std::cmp::Reverse(j)))
-                .unwrap_or(0)
+                .unwrap_or(0);
+            (best_j, left[best_j] + right[best_j])
         };
+        if best_len == 0 {
+            return;
+        }
         // Release both rows before descending. When split stays at zero (for
         // example, unrelated inputs), retaining them in every parent frame
         // would use O(b * log(a)) auxiliary memory instead of O(b).
@@ -543,13 +610,9 @@ pub(crate) fn diff_il_lines_with_variables(
 
     let n = keys_a.len();
     let m = keys_b.len();
+    let (ids_a, ids_b, unique_a) = intern_str_slices(&keys_a, &keys_b);
 
-    // Preserve the original full-matrix tie behavior for ordinary functions.
-    // Larger decompiler output uses exact Hirschberg alignment, avoiding the
-    // quadratic allocation without falling back to an approximate positional diff.
-    const MAX_LCS_CELLS: usize = 4_000_000;
-    if n.checked_mul(m).is_none_or(|cells| cells > MAX_LCS_CELLS) {
-        let matches = linear_memory_lcs_matches(&keys_a, &keys_b);
+    let emit_from_matches = |matches: Vec<(usize, usize)>| -> IlDiff {
         let lcs = matches.len();
         let mut aligned = Vec::with_capacity(n + m - lcs);
         let (mut next_a, mut next_b) = (0usize, 0usize);
@@ -569,8 +632,13 @@ pub(crate) fn diff_il_lines_with_variables(
         aligned.extend((next_a..n).map(Aligned::Delete));
         aligned.extend((next_b..m).map(Aligned::Insert));
         pair_replacements(&mut aligned);
-        let similarity = lcs as f64 / n.max(m) as f64;
-        return IlDiff {
+        let denom = n.max(m);
+        let similarity = if denom == 0 {
+            1.0
+        } else {
+            lcs as f64 / denom as f64
+        };
+        IlDiff {
             lines: materialize_lines(
                 lines_a,
                 lines_b,
@@ -581,53 +649,99 @@ pub(crate) fn diff_il_lines_with_variables(
                 aligned,
             ),
             similarity,
-        };
+        }
+    };
+
+    // Disjoint inputs have an empty LCS; avoid quadratic DP work completely.
+    if !ids_b.iter().any(|&id| id < unique_a) {
+        return emit_from_matches(Vec::new());
     }
 
-    // LCS DP over canonical keys.
-    let mut dp = vec![vec![0usize; m + 1]; n + 1];
-    for i in (0..n).rev() {
-        for j in (0..m).rev() {
-            dp[i][j] = if keys_a[i] == keys_b[j] {
-                dp[i + 1][j + 1] + 1
+    // Consume any matching leading prefix before checking the DP threshold:
+    // the full-matrix backtracker always pairs `ids_a[0] == ids_b[0]` first.
+    let prefix = ids_a.iter().zip(&ids_b).take_while(|(a, b)| a == b).count();
+    let rem_a = &ids_a[prefix..];
+    let rem_b = &ids_b[prefix..];
+    if rem_a.is_empty() || rem_b.is_empty() {
+        return emit_from_matches((0..prefix).map(|k| (k, k)).collect());
+    }
+
+    // Preserve the original full-matrix tie behavior for ordinary functions.
+    // Larger decompiler output uses exact Hirschberg alignment, avoiding the
+    // quadratic allocation without falling back to an approximate positional diff.
+    const MAX_LCS_CELLS: usize = 4_000_000;
+    if rem_a
+        .len()
+        .checked_mul(rem_b.len())
+        .is_none_or(|cells| cells > MAX_LCS_CELLS)
+    {
+        let mut matches = Vec::with_capacity(prefix + rem_a.len().min(rem_b.len()));
+        matches.extend((0..prefix).map(|k| (k, k)));
+        for (ra, rb) in linear_memory_lcs_matches(rem_a, rem_b) {
+            matches.push((prefix + ra, prefix + rb));
+        }
+        return emit_from_matches(matches);
+    }
+
+    // LCS DP over interned canonical keys (flat row-major u32 matrix).
+    let (rn, rm) = (rem_a.len(), rem_b.len());
+    let cols = rm + 1;
+    let mut dp = vec![0u32; (rn + 1) * cols];
+    for i in (0..rn).rev() {
+        let a_id = rem_a[i];
+        let row = i * cols;
+        let next_row = (i + 1) * cols;
+        for j in (0..rm).rev() {
+            dp[row + j] = if a_id == rem_b[j] {
+                dp[next_row + j + 1] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[next_row + j].max(dp[row + j + 1])
             };
         }
     }
-    let lcs = dp[0][0];
+    let lcs = prefix + dp[0] as usize;
 
     // Backtrack into aligned ops. Unmatched A/B lines are first emitted as
     // delete/insert, then adjacent delete+insert runs are paired into `replace`
     // so changed lines show side by side.
-    let mut aligned: Vec<Aligned> = Vec::new();
+    let mut aligned: Vec<Aligned> = Vec::with_capacity(n + m - lcs);
+    for k in 0..prefix {
+        let same = lines_a[k].text.trim() == lines_b[k].text.trim();
+        aligned.push(if same {
+            Aligned::Equal(k, k)
+        } else {
+            Aligned::Rename(k, k)
+        });
+    }
     let (mut i, mut j) = (0usize, 0usize);
-    while i < n && j < m {
-        if keys_a[i] == keys_b[j] {
+    while i < rn && j < rm {
+        if rem_a[i] == rem_b[j] {
             // Same canonical form: equal if rendered text matches, else a
             // cosmetic rename (var renumber / matched-callee rename).
-            let same = lines_a[i].text.trim() == lines_b[j].text.trim();
+            let ia = prefix + i;
+            let ib = prefix + j;
+            let same = lines_a[ia].text.trim() == lines_b[ib].text.trim();
             aligned.push(if same {
-                Aligned::Equal(i, j)
+                Aligned::Equal(ia, ib)
             } else {
-                Aligned::Rename(i, j)
+                Aligned::Rename(ia, ib)
             });
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
-            aligned.push(Aligned::Delete(i));
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+            aligned.push(Aligned::Delete(prefix + i));
             i += 1;
         } else {
-            aligned.push(Aligned::Insert(j));
+            aligned.push(Aligned::Insert(prefix + j));
             j += 1;
         }
     }
-    while i < n {
-        aligned.push(Aligned::Delete(i));
+    while i < rn {
+        aligned.push(Aligned::Delete(prefix + i));
         i += 1;
     }
-    while j < m {
-        aligned.push(Aligned::Insert(j));
+    while j < rm {
+        aligned.push(Aligned::Insert(prefix + j));
         j += 1;
     }
 
@@ -655,6 +769,105 @@ pub(crate) fn diff_il_lines_with_variables(
     IlDiff { lines, similarity }
 }
 
+/// Compute the exact similarity reported by `diff_il_lines` from precomputed
+/// canonical line keys without building alignment operations or token spans.
+pub(crate) fn semantic_similarity_keys<S: AsRef<str>>(keys_a: &[S], keys_b: &[S]) -> f64 {
+    let (n, m) = (keys_a.len(), keys_b.len());
+    let denominator = n.max(m);
+    if denominator == 0 {
+        return 1.0;
+    }
+    if n == 0 || m == 0 {
+        return 0.0;
+    }
+
+    // Trim matching prefix and suffix before interning and running the O(n*m)
+    // rolling-row LCS: unchanged and lightly patched functions collapse here.
+    let prefix = keys_a
+        .iter()
+        .zip(keys_b)
+        .take_while(|(a, b)| a.as_ref() == b.as_ref())
+        .count();
+    let rem_a = &keys_a[prefix..];
+    let rem_b = &keys_b[prefix..];
+    let suffix = rem_a
+        .iter()
+        .rev()
+        .zip(rem_b.iter().rev())
+        .take_while(|(a, b)| a.as_ref() == b.as_ref())
+        .count();
+    let mid_a = &rem_a[..rem_a.len() - suffix];
+    let mid_b = &rem_b[..rem_b.len() - suffix];
+    let fixed = prefix + suffix;
+    if mid_a.is_empty() || mid_b.is_empty() {
+        return fixed as f64 / denominator as f64;
+    }
+
+    // Similarity needs only the LCS length, so filter to keys present in both
+    // sides (exact for LCS length), trim any newly exposed prefix/suffix, and
+    // run two rolling u32 rows with minimal allocation and cache pressure.
+    let (ids_a, ids_b, unique_a) = intern_str_slices(mid_a, mid_b);
+    let mut in_b = vec![false; unique_a as usize];
+    let mut shared_b = Vec::with_capacity(ids_b.len());
+    for &id in &ids_b {
+        if id < unique_a {
+            in_b[id as usize] = true;
+            shared_b.push(id);
+        }
+    }
+    if shared_b.is_empty() {
+        return fixed as f64 / denominator as f64;
+    }
+    let shared_a: Vec<u32> = ids_a
+        .into_iter()
+        .filter(|&id| in_b[id as usize])
+        .collect();
+    if shared_a.is_empty() {
+        return fixed as f64 / denominator as f64;
+    }
+
+    let extra_prefix = shared_a
+        .iter()
+        .zip(&shared_b)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let rem_a = &shared_a[extra_prefix..];
+    let rem_b = &shared_b[extra_prefix..];
+    let extra_suffix = rem_a
+        .iter()
+        .rev()
+        .zip(rem_b.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let core_a = &rem_a[..rem_a.len() - extra_suffix];
+    let core_b = &rem_b[..rem_b.len() - extra_suffix];
+    let fixed = fixed + extra_prefix + extra_suffix;
+    if core_a.is_empty() || core_b.is_empty() {
+        return fixed as f64 / denominator as f64;
+    }
+
+    let (rows, columns) = if core_b.len() <= core_a.len() {
+        (core_a, core_b)
+    } else {
+        (core_b, core_a)
+    };
+    let mut previous = vec![0u32; columns.len() + 1];
+    let mut current = vec![0u32; columns.len() + 1];
+    for &row in rows.iter().rev() {
+        for j in (0..columns.len()).rev() {
+            current[j] = if row == columns[j] {
+                previous[j + 1] + 1
+            } else {
+                previous[j].max(current[j + 1])
+            };
+        }
+        std::mem::swap(&mut previous, &mut current);
+        current.fill(0);
+    }
+    (fixed + previous[0] as usize) as f64 / denominator as f64
+}
+
+#[cfg(test)]
 /// Compute the exact similarity reported by `diff_il_lines` without building
 /// alignment operations or token spans. This is used by the graph endpoint,
 /// which displays the score but already obtains per-block line detail
@@ -676,33 +889,7 @@ pub(crate) fn semantic_similarity(
         .iter()
         .map(|line| canonical_line(line, &empty_map, &empty_map, &variables_b))
         .collect();
-    let (n, m) = (keys_a.len(), keys_b.len());
-    let denominator = n.max(m);
-    if denominator == 0 {
-        return 1.0;
-    }
-
-    // Similarity needs only the LCS length, so two rolling rows produce the
-    // same score as the full alignment matrix with much less allocation.
-    let (rows, columns) = if m <= n {
-        (&keys_a, &keys_b)
-    } else {
-        (&keys_b, &keys_a)
-    };
-    let mut previous = vec![0usize; columns.len() + 1];
-    let mut current = vec![0usize; columns.len() + 1];
-    for i in (0..rows.len()).rev() {
-        for j in (0..columns.len()).rev() {
-            current[j] = if rows[i] == columns[j] {
-                previous[j + 1] + 1
-            } else {
-                previous[j].max(current[j + 1])
-            };
-        }
-        std::mem::swap(&mut previous, &mut current);
-        current.fill(0);
-    }
-    previous[0] as f64 / denominator as f64
+    semantic_similarity_keys(&keys_a, &keys_b)
 }
 
 fn materialize_lines(
@@ -839,7 +1026,12 @@ fn token_spans_with_maps(
     {
         let keys_a: Vec<&str> = ta.iter().map(|(_, canonical)| canonical.as_str()).collect();
         let keys_b: Vec<&str> = tb.iter().map(|(_, canonical)| canonical.as_str()).collect();
-        let matches = linear_memory_lcs_matches(&keys_a, &keys_b);
+        let (ids_a, ids_b, unique_a) = intern_str_slices(&keys_a, &keys_b);
+        let matches = if ids_b.iter().any(|&id| id < unique_a) {
+            linear_memory_lcs_matches(&ids_a, &ids_b)
+        } else {
+            Vec::new()
+        };
         let mut matched_a = vec![false; na];
         let mut matched_b = vec![false; nb];
         for (a, b) in matches {
@@ -1849,5 +2041,94 @@ mod tests {
             semantic_similarity(&req.a.lines, &req.b.lines, &req.rename_map, &req.addr_map,),
             diff_il(&req).similarity
         );
+    }
+
+    #[test]
+    fn optimized_lcs_and_similarity_match_naive_dp_exhaustively() {
+        fn naive_lcs_matches(a: &[&str], b: &[&str]) -> Vec<(usize, usize)> {
+            let (n, m) = (a.len(), b.len());
+            let mut dp = vec![vec![0usize; m + 1]; n + 1];
+            for i in (0..n).rev() {
+                for j in (0..m).rev() {
+                    dp[i][j] = if a[i] == b[j] {
+                        dp[i + 1][j + 1] + 1
+                    } else {
+                        dp[i + 1][j].max(dp[i][j + 1])
+                    };
+                }
+            }
+            let mut matches = Vec::new();
+            let (mut i, mut j) = (0, 0);
+            while i < n && j < m {
+                if a[i] == b[j] {
+                    matches.push((i, j));
+                    i += 1;
+                    j += 1;
+                } else if dp[i + 1][j] >= dp[i][j + 1] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            matches
+        }
+
+        let alphabet = ["a", "b", "c", "d"];
+        let mut seqs: Vec<Vec<&str>> = vec![Vec::new()];
+        for len in 1..=5 {
+            let count = 3usize.pow(len as u32);
+            for mut code in 0..count {
+                let mut seq = Vec::with_capacity(len);
+                for _ in 0..len {
+                    seq.push(alphabet[code % 3]);
+                    code /= 3;
+                }
+                seqs.push(seq);
+            }
+        }
+        // Include a disjoint sequence using "d" only.
+        seqs.push(vec!["d", "d", "d"]);
+
+        for a in &seqs {
+            for b in seqs.iter().step_by(3) {
+                let expected = naive_lcs_matches(a, b);
+                let (ids_a, ids_b, _) = intern_str_slices(a, b);
+                let hirschberg = linear_memory_lcs_matches(&ids_a, &ids_b);
+                assert_eq!(
+                    hirschberg.len(),
+                    expected.len(),
+                    "Hirschberg LCS length diverged for {a:?} vs {b:?}"
+                );
+                for w in hirschberg.windows(2) {
+                    assert!(w[0].0 < w[1].0 && w[0].1 < w[1].1);
+                }
+                for &(ia, ib) in &hirschberg {
+                    assert_eq!(a[ia], b[ib]);
+                }
+
+                // Verify `diff_il_lines` preserves exact full-matrix tie-breaking.
+                let lines_a: Vec<IlLine> = a.iter().map(|&s| line(vec![], s)).collect();
+                let lines_b: Vec<IlLine> = b.iter().map(|&s| line(vec![], s)).collect();
+                let diff = diff_il_lines(&lines_a, &lines_b, &HashMap::new(), &HashMap::new());
+                let equal_count = diff
+                    .lines
+                    .iter()
+                    .filter(|l| l.op == DiffOp::Equal)
+                    .count();
+                assert_eq!(equal_count, expected.len());
+                let denom = a.len().max(b.len());
+                let expected_sim = if denom == 0 {
+                    1.0
+                } else {
+                    expected.len() as f64 / denom as f64
+                };
+                assert!((diff.similarity - expected_sim).abs() < 1e-12);
+                let got_sim = semantic_similarity_keys(a, b);
+                assert!(
+                    (got_sim - expected_sim).abs() < 1e-12,
+                    "similarity diverged for {a:?} vs {b:?}: got {got_sim}, expected {expected_sim}"
+                );
+            }
+        }
     }
 }

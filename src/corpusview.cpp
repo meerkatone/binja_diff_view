@@ -438,6 +438,9 @@ class CorpusMatrixModel : public QAbstractTableModel
 		refreshEdge(result->edge);
 	}
 
+	const auto& results() const { return m_results; }
+	const auto& states() const { return m_states; }
+
 	void invalidateBinary(CorpusBinaryId binary)
 	{
 		for (auto it = m_results.begin(); it != m_results.end();)
@@ -1901,14 +1904,14 @@ class CorpusWorkspace : public QWidget
 			    m_patchMinimumMargin = value / 100.0;
 			    if (m_patchSignature && !m_scheduler->running())
 				    beginPatchClassification();
-			    saveManifest(m_scheduler && m_scheduler->running());
+			    saveManifest();
 		    });
 		connect(patchCoverage, &QDoubleSpinBox::valueChanged, this,
 		    [this](double value) {
 			    m_patchMinimumCoverage = value / 100.0;
 			    if (m_patchSignature && !m_scheduler->running())
 				    beginPatchClassification();
-			    saveManifest(m_scheduler && m_scheduler->running());
+			    saveManifest();
 		    });
 		auto applyFilters = [this, minimumInstructions, excludeThunks,
 		    excludeStubs, excludeGenerated, includeExact]() {
@@ -1954,7 +1957,7 @@ class CorpusWorkspace : public QWidget
 			rebuildFamilies();
 			if (m_patchSignature && !m_scheduler->running())
 				beginPatchClassification();
-			saveManifest(m_scheduler && m_scheduler->running());
+			saveManifest();
 		};
 		connect(minimumScore, &QDoubleSpinBox::valueChanged, this,
 		    [updateMinimums](double) { updateMinimums(); });
@@ -1982,7 +1985,6 @@ class CorpusWorkspace : public QWidget
 					m_details->setText(QString::fromStdString(result->error));
 				return;
 			}
-			m_pairResults[result->edge] = result;
 			if (result->matches && result->matches->valid)
 				updateCorpusBinaryCounts(m_binaries, result->edge, result->rawMetrics);
 			auto displayed = filteredPairResult(result);
@@ -1998,7 +2000,7 @@ class CorpusWorkspace : public QWidget
 			m_details->setText(QString("Pair %1 → %2: %3%4")
 			    .arg(result->edge.source + 1).arg(result->edge.target + 1).arg(state)
 			    .arg(result->error.empty() ? QString() : QString(". %1").arg(QString::fromStdString(result->error))));
-			saveManifest(completed < total);
+			saveManifest();
 		});
 		connect(m_scheduler, &CorpusScheduler::runFinished, this,
 		    [this](CorpusResultRef result) {
@@ -2007,10 +2009,10 @@ class CorpusWorkspace : public QWidget
 				m_patchPairRun = false;
 				m_cancel->setEnabled(false);
 				m_progress->setRange(0, static_cast<int>(m_plan.edges.size()));
-				m_progress->setValue(static_cast<int>(m_pairResults.size()));
+				m_progress->setValue(static_cast<int>(m_model->results().size()));
 				m_progressText->setText("Corpus analysis complete");
 				classifyPatchSignature();
-				saveManifest(false);
+				saveManifest();
 				return;
 			}
 			m_familyRebuildTimer->stop();
@@ -2039,7 +2041,7 @@ class CorpusWorkspace : public QWidget
 				    .arg(elapsedMilliseconds, 0, 'f', 3)
 				    .arg(startingMiB, 0, 'f', 1).arg(peakMiB, 0, 'f', 1));
 			}
-			saveManifest(result && result->partial);
+			saveManifest();
 		});
 		connect(m_matrix, &QTableView::doubleClicked, this,
 		    [this](const QModelIndex& index) { openCell(index); });
@@ -2185,13 +2187,13 @@ class CorpusWorkspace : public QWidget
 		identityManifest.binaries = m_binaries;
 		identityManifest.plan = m_plan;
 		m_manifestPath = corpusManifestPath(identityManifest);
-		saveManifest(m_scheduler && m_scheduler->running());
+		saveManifest();
 		m_details->setText(QString("Refreshed corpus caches after saving %1.")
 		    .arg(QString::fromStdString(m_binaries[savedIndex].displayName)));
 	}
 
   private:
-	CorpusManifest currentManifest(bool partial) const
+	CorpusManifest currentManifest() const
 	{
 		CorpusManifest manifest;
 		manifest.binaries = m_binaries;
@@ -2205,24 +2207,23 @@ class CorpusWorkspace : public QWidget
 		manifest.lastRunElapsedMicroseconds = m_lastRunElapsedMicroseconds;
 		manifest.lastRunStartingResidentBytes = m_lastRunStartingResidentBytes;
 		manifest.lastRunPeakResidentBytes = m_lastRunPeakResidentBytes;
-		manifest.partial = partial;
-		for (const auto& edge : m_plan.edges)
-		{
-			auto pair = m_pairResults.find(edge);
-			manifest.pairStates[edge] = pair == m_pairResults.end() || !pair->second
-			    ? CorpusPairState::Queued : pair->second->state;
-			if (pair != m_pairResults.end() && pair->second)
-				manifest.pairErrors[edge] = pair->second->error;
-		}
+		manifest.pairStates = m_model->states();
+		std::vector<CorpusPairState> states;
+		for (const auto& [edge, state] : manifest.pairStates)
+			states.push_back(state);
+		manifest.partial = summarizeCorpusCompletion(states).partial;
+		for (const auto& [edge, result] : m_model->results())
+			if (!result->error.empty())
+				manifest.pairErrors[edge] = result->error;
 		return manifest;
 	}
 
-	void saveManifest(bool partial)
+	void saveManifest()
 	{
 		if (!m_manifestPath)
 			return;
 		std::string error;
-		if (!saveCorpusManifest(*m_manifestPath, currentManifest(partial), &error))
+		if (!saveCorpusManifest(*m_manifestPath, currentManifest(), &error))
 			m_details->setText(QString("Could not save corpus manifest. %1")
 			    .arg(QString::fromStdString(error)));
 	}
@@ -2246,7 +2247,7 @@ class CorpusWorkspace : public QWidget
 			m_details->setText("Families are updating. Export again when the rebuild completes.");
 			return;
 		}
-		CorpusManifest manifest = currentManifest(m_scheduler && m_scheduler->running());
+		CorpusManifest manifest = currentManifest();
 		// Copy the displayed generation once. Workers own values and shared pair
 		// references only; later arrivals and window closure cannot change the export.
 		using ExportResult = std::pair<bool, std::string>;
@@ -2262,7 +2263,7 @@ class CorpusWorkspace : public QWidget
 		});
 		m_details->setText(QString("Exporting corpus results to %1…").arg(path));
 		watcher->setFuture(QtConcurrent::run([json, path = path.toStdString(),
-		    manifest = std::move(manifest), pairs = m_pairResults,
+		    manifest = std::move(manifest), pairs = m_model->results(),
 		    families = m_familyModel->families(), task]() -> ExportResult {
 			ExportResult result;
 			try
@@ -2445,7 +2446,7 @@ class CorpusWorkspace : public QWidget
 		if (missing.empty())
 		{
 			classifyPatchSignature();
-			saveManifest(false);
+			saveManifest();
 			return;
 		}
 
@@ -2599,7 +2600,8 @@ class CorpusWorkspace : public QWidget
 	{
 		m_metricFilters = filters;
 		CorpusMetricFlagBatch flags(filters);
-		for (const auto& [edge, result] : m_pairResults)
+		const auto existing = m_model->results();
+		for (const auto& [edge, result] : existing)
 		{
 			(void)edge;
 			auto filtered = filteredPairResult(result, &flags);
@@ -2607,7 +2609,7 @@ class CorpusWorkspace : public QWidget
 			m_reuseModel->setResult(filtered);
 		}
 		showCellDetails(m_matrix->currentIndex());
-		saveManifest(m_scheduler && m_scheduler->running());
+		saveManifest();
 	}
 
 	void rebuildFamilies()
@@ -2629,7 +2631,7 @@ class CorpusWorkspace : public QWidget
 		// Only immutable pair payloads and value settings cross into the worker.
 		// No QWidget, model, BinaryView, or workspace lifetime is captured.
 		m_familyWatcher->setFuture(QtConcurrent::run(
-		    [pairs = m_pairResults, mode = m_mode, reference = m_reference,
+		    [pairs = m_model->results(), mode = m_mode, reference = m_reference,
 		        order = m_order, settings = m_familySettings]() {
 			    auto result = std::make_shared<FamilyBuildResult>();
 			    QElapsedTimer timer;
@@ -2812,7 +2814,7 @@ class CorpusWorkspace : public QWidget
 				found = results.find({target, source});
 			return found == results.end() ? CorpusPairResultRef {} : found->second;
 		};
-		CorpusPairResultRef result = findResult(m_pairResults);
+		CorpusPairResultRef result = findResult(m_model->results());
 		if (!result)
 			result = findResult(m_patchPairResults);
 		if (!result || !result->matches
@@ -3219,7 +3221,6 @@ class CorpusWorkspace : public QWidget
 	std::vector<CorpusBinaryId> m_order;
 	CorpusMode m_mode = CorpusMode::Reference;
 	std::optional<CorpusBinaryId> m_reference;
-	std::map<CorpusEdgeKey, CorpusPairResultRef> m_pairResults;
 	std::map<CorpusEdgeKey, CorpusPairResultRef> m_patchPairResults;
 	bool m_patchPairRun = false;
 	CorpusMetricFilters m_metricFilters;

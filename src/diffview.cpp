@@ -486,6 +486,10 @@ bool runPaneWorkWithProgress(UIContext* context, const std::vector<DiffWorkspace
 		{
 			LogWarn("binja_diff_view: background preparation failed: %s", exception.what());
 		}
+		catch (...)
+		{
+			LogWarn("binja_diff_view: background preparation failed with an unknown exception");
+		}
 	}));
 	if (!watcher.isFinished())
 		loop.exec();

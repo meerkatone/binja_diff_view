@@ -30,6 +30,8 @@ struct TrustedMatchEvidence {
     callers_b: Vec<FxHashSet<usize>>,
     callees_a: Vec<FxHashSet<usize>>,
     callees_b: Vec<FxHashSet<usize>>,
+    caller_memberships_a: Vec<Vec<usize>>,
+    callee_memberships_a: Vec<Vec<usize>>,
     caller_memberships_b: Vec<Vec<usize>>,
     callee_memberships_b: Vec<Vec<usize>>,
 }
@@ -64,8 +66,8 @@ impl TrustedMatchEvidence {
         };
         let (callers_a, callees_a) = neighborhoods(functions_a);
         let (callers_b, callees_b) = neighborhoods(functions_b);
-        // Invert the B-side neighbor sets exactly as extracted. The callers
-        // and callees lists need not be reciprocal in an incomplete analysis.
+        // Invert neighbor sets exactly as extracted. The callers and callees
+        // lists need not be reciprocal in an incomplete analysis.
         let memberships = |neighbors: &[FxHashSet<usize>]| {
             let mut inverse = vec![Vec::new(); neighbors.len()];
             for (function, members) in neighbors.iter().enumerate() {
@@ -75,6 +77,8 @@ impl TrustedMatchEvidence {
             }
             inverse
         };
+        let caller_memberships_a = memberships(&callers_a);
+        let callee_memberships_a = memberships(&callees_a);
         let caller_memberships_b = memberships(&callers_b);
         let callee_memberships_b = memberships(&callees_b);
         Self {
@@ -86,11 +90,14 @@ impl TrustedMatchEvidence {
             callers_b,
             callees_a,
             callees_b,
+            caller_memberships_a,
+            callee_memberships_a,
             caller_memberships_b,
             callee_memberships_b,
         }
     }
 
+    #[cfg(test)]
     /// Enumerate only pairs with at least one mapped neighbor in common.
     /// A pair without positive support cannot pass the refinement gate.
     fn neighbor_supported_pairs(
@@ -614,6 +621,11 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
 /// solving. This keeps the optimal path cheap for the common case of small
 /// duplicate buckets.
 fn assign_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
+    enum Side {
+        A(usize),
+        B(usize),
+    }
+
     annotate_ambiguity_margins(&mut candidates);
     let mut by_a: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     let mut by_b: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
@@ -621,22 +633,44 @@ fn assign_candidates(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
         by_a.entry(candidate.a).or_default().push(index);
         by_b.entry(candidate.b).or_default().push(index);
     }
-    let mut visited = vec![false; candidates.len()];
+    let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
+    let mut visited_a = FxHashSet::default();
+    let mut visited_b = FxHashSet::default();
     let mut selected = Vec::new();
-    for seed in 0..candidates.len() {
-        if visited[seed] {
+    for seed in 0..slots.len() {
+        let Some(first) = slots[seed].as_ref() else {
             continue;
-        }
-        let mut queue = VecDeque::from([seed]);
+        };
+        let mut queue = VecDeque::new();
         let mut component = Vec::new();
-        visited[seed] = true;
-        while let Some(index) = queue.pop_front() {
-            let candidate = &candidates[index];
-            component.push(candidate.clone());
-            for neighbor in by_a[&candidate.a].iter().chain(by_b[&candidate.b].iter()) {
-                if !visited[*neighbor] {
-                    visited[*neighbor] = true;
-                    queue.push_back(*neighbor);
+        if visited_a.insert(first.a) {
+            queue.push_back(Side::A(first.a));
+        }
+        while let Some(vertex) = queue.pop_front() {
+            match vertex {
+                Side::A(a) => {
+                    if let Some(edges) = by_a.get(&a) {
+                        for &edge in edges {
+                            if let Some(candidate) = slots[edge].take() {
+                                if visited_b.insert(candidate.b) {
+                                    queue.push_back(Side::B(candidate.b));
+                                }
+                                component.push(candidate);
+                            }
+                        }
+                    }
+                }
+                Side::B(b) => {
+                    if let Some(edges) = by_b.get(&b) {
+                        for &edge in edges {
+                            if let Some(candidate) = slots[edge].take() {
+                                if visited_a.insert(candidate.a) {
+                                    queue.push_back(Side::A(candidate.a));
+                                }
+                                component.push(candidate);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -754,8 +788,12 @@ impl PreparedMatching {
         })
     }
 
-    fn functions<'a>(&'a self, original: &'a [FunctionInfo]) -> &'a [FunctionInfo] {
+    pub(crate) fn functions<'a>(&'a self, original: &'a [FunctionInfo]) -> &'a [FunctionInfo] {
         self.ordered.as_deref().unwrap_or(original)
+    }
+
+    pub(crate) fn features(&self) -> &[FunctionFeatures] {
+        &self.features
     }
 
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
@@ -925,10 +963,31 @@ impl MatchingEngine {
         evidence.seed_unique(&names_a, &names_b, cancelled)?;
         // Recover neighborhood discrimination through tentative correspondences.
         // These influence ranking only; they never reserve an endpoint or become
-        // binding identity evidence. Recompute facts against each full snapshot.
-        // Retain buckets, and enumerate only pairs with a mapped neighbor in
-        // common during refinement.
-        let mut groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+        // binding identity evidence. Track newly mapped frontiers incrementally
+        // instead of rescanning every bucket on each round.
+        #[derive(Clone, Copy, Default)]
+        struct GroupIds {
+            ids: [usize; 5],
+            len: u8,
+        }
+        impl GroupIds {
+            #[inline]
+            fn push(&mut self, id: usize) {
+                self.ids[self.len as usize] = id;
+                self.len += 1;
+            }
+            #[inline]
+            fn as_slice(&self) -> &[usize] {
+                &self.ids[..self.len as usize]
+            }
+            #[inline]
+            fn is_empty(&self) -> bool {
+                self.len == 0
+            }
+        }
+        let mut groups_for_a = vec![GroupIds::default(); functions_a.len()];
+        let mut groups_for_b = vec![GroupIds::default(); functions_b.len()];
+        let mut next_group_id = 0usize;
         macro_rules! join_keys {
             ($left:expr, $right:expr) => {{
                 let (mut left, mut right) = (FxHashMap::default(), FxHashMap::default());
@@ -950,7 +1009,14 @@ impl MatchingEngine {
                 }
                 for (key, aa) in left {
                     if let Some(bb) = right.remove(key) {
-                        groups.push((aa, bb));
+                        let group_id = next_group_id;
+                        next_group_id += 1;
+                        for &a in &aa {
+                            groups_for_a[a].push(group_id);
+                        }
+                        for &b in &bb {
+                            groups_for_b[b].push(group_id);
+                        }
                     }
                 }
             }};
@@ -960,66 +1026,271 @@ impl MatchingEngine {
         join_keys!(&wl_a, &wl_b);
         join_keys!(&md_a, &md_b);
         join_keys!(&spp_a, &spp_b);
+        let share_group = |a: usize, b: usize| -> bool {
+            let left = groups_for_a[a].as_slice();
+            let right = groups_for_b[b].as_slice();
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < left.len() && j < right.len() {
+                match left[i].cmp(&right[j]) {
+                    std::cmp::Ordering::Equal => return true,
+                    std::cmp::Ordering::Less => i += 1,
+                    std::cmp::Ordering::Greater => j += 1,
+                }
+            }
+            false
+        };
         let mut rejected_context = FxHashSet::default();
+        let mut candidate_pool = FxHashSet::default();
+        let mut body_ok_cache: FxHashMap<(usize, usize), bool> = FxHashMap::default();
+        let mut frontier: Vec<(usize, usize)> =
+            evidence.anchors_a.iter().map(|(&a, &b)| (a, b)).collect();
+        let body_ok = |a: usize, b: usize, cache: &mut FxHashMap<(usize, usize), bool>| -> bool {
+            *cache.entry((a, b)).or_insert_with(|| {
+                let exact_or_name = (exact_a[a].is_some() && exact_a[a] == exact_b[b])
+                    || (names_a[a].is_some() && names_a[a] == names_b[b]);
+                if exact_or_name {
+                    return true;
+                }
+                let (similarity, _) = DiffAlgorithms::compute_match_details_with_features(
+                    &functions_a[a],
+                    &functions_b[b],
+                    &features_a[a],
+                    &features_b[b],
+                );
+                let keyed = (md_a[a].is_some() && md_a[a] == md_b[b])
+                    || (spp_a[a].is_some() && spp_a[a] == spp_b[b]);
+                let threshold = if keyed {
+                    self.similarity_threshold
+                } else {
+                    (self.similarity_threshold - 0.2).max(0.3)
+                };
+                similarity >= threshold
+            })
+        };
         loop {
-            let mut supported = FxHashSet::default();
-            let (mut degrees_a, mut degrees_b) = (FxHashMap::default(), FxHashMap::default());
-            for (aa, bb) in &groups {
-                for (a, b) in evidence.neighbor_supported_pairs(aa, bb, cancelled)? {
-                    if cancelled() {
-                        bail!("function matching cancelled");
-                    }
-                    if rejected_context.contains(&(a, b))
-                        || evidence.anchors_a.contains_key(&a)
-                        || evidence.anchors_b.contains_key(&b)
-                        || evidence.context_a.contains_key(&a)
-                        || evidence.context_b.contains_key(&b)
-                    {
-                        continue;
-                    }
-                    let (positive, negative) = evidence.neighbor_counts(a, b);
-                    if positive == 0 || positive <= negative {
-                        continue;
-                    }
-                    let exact_or_name = (exact_a[a].is_some() && exact_a[a] == exact_b[b])
-                        || (names_a[a].is_some() && names_a[a] == names_b[b]);
-                    if !exact_or_name {
-                        let (similarity, _) = DiffAlgorithms::compute_match_details_with_features(
-                            &functions_a[a],
-                            &functions_b[b],
-                            &features_a[a],
-                            &features_b[b],
-                        );
-                        let keyed = (md_a[a].is_some() && md_a[a] == md_b[b])
-                            || (spp_a[a].is_some() && spp_a[a] == spp_b[b]);
-                        let threshold = if keyed {
-                            self.similarity_threshold
-                        } else {
-                            (self.similarity_threshold - 0.2).max(0.3)
-                        };
-                        if similarity < threshold {
+            for (na, nb) in frontier.drain(..) {
+                if cancelled() {
+                    bail!("function matching cancelled");
+                }
+                for (members_a, members_b) in [
+                    (
+                        &evidence.caller_memberships_a[na],
+                        &evidence.caller_memberships_b[nb],
+                    ),
+                    (
+                        &evidence.callee_memberships_a[na],
+                        &evidence.callee_memberships_b[nb],
+                    ),
+                ] {
+                    for &a in members_a {
+                        if cancelled() {
+                            bail!("function matching cancelled");
+                        }
+                        if evidence.anchors_a.contains_key(&a)
+                            || evidence.context_a.contains_key(&a)
+                            || groups_for_a[a].is_empty()
+                        {
                             continue;
                         }
+                        for &b in members_b {
+                            if cancelled() {
+                                bail!("function matching cancelled");
+                            }
+                            if evidence.anchors_b.contains_key(&b)
+                                || evidence.context_b.contains_key(&b)
+                                || rejected_context.contains(&(a, b))
+                                || candidate_pool.contains(&(a, b))
+                                || !share_group(a, b)
+                            {
+                                continue;
+                            }
+                            if body_ok(a, b, &mut body_ok_cache) {
+                                candidate_pool.insert((a, b));
+                            }
+                        }
                     }
-                    if !supported.insert((a, b)) {
-                        continue;
-                    }
-                    *degrees_a.entry(a).or_insert(0usize) += 1;
-                    *degrees_b.entry(b).or_insert(0usize) += 1;
                 }
             }
-            let mut added = false;
+            candidate_pool.retain(|&(a, b)| {
+                !rejected_context.contains(&(a, b))
+                    && !evidence.anchors_a.contains_key(&a)
+                    && !evidence.anchors_b.contains_key(&b)
+                    && !evidence.context_a.contains_key(&a)
+                    && !evidence.context_b.contains_key(&b)
+            });
+            let mut supported = Vec::new();
+            let (mut degrees_a, mut degrees_b) = (FxHashMap::default(), FxHashMap::default());
+            for &(a, b) in &candidate_pool {
+                if cancelled() {
+                    bail!("function matching cancelled");
+                }
+                let (positive, negative) = evidence.neighbor_counts(a, b);
+                if positive == 0 || positive <= negative {
+                    continue;
+                }
+                supported.push((a, b));
+                *degrees_a.entry(a).or_insert(0usize) += 1;
+                *degrees_b.entry(b).or_insert(0usize) += 1;
+            }
+            let mut newly_added = Vec::new();
+            let mut needs_prune = false;
             for (a, b) in supported {
                 if degrees_a[&a] == 1 && degrees_b[&b] == 1 {
-                    evidence.context_a.insert(a, b);
-                    evidence.context_b.insert(b, a);
-                    added = true;
+                    // Check reachability from the already-reachable snapshot
+                    // (anchors ∪ previous context) before mutating context.
+                    // In non-reciprocal graphs, a pair may have positive
+                    // neighbor_counts without an incoming BFS edge in prune_context.
+                    if !needs_prune {
+                        let directly_reachable = evidence.caller_memberships_a[a]
+                            .iter()
+                            .any(|na| {
+                                evidence
+                                    .anchors_a
+                                    .get(na)
+                                    .or_else(|| evidence.context_a.get(na))
+                                    .is_some_and(|nb| evidence.callers_b[*nb].contains(&b))
+                            })
+                            || evidence.callee_memberships_a[a].iter().any(|na| {
+                                evidence
+                                    .anchors_a
+                                    .get(na)
+                                    .or_else(|| evidence.context_a.get(na))
+                                    .is_some_and(|nb| evidence.callees_b[*nb].contains(&b))
+                            });
+                        if !directly_reachable {
+                            needs_prune = true;
+                        }
+                    }
+                    newly_added.push((a, b));
                 }
             }
-            rejected_context.extend(evidence.prune_context(cancelled)?);
-            if !added {
+            if newly_added.is_empty() {
                 break;
             }
+            for &(a, b) in &newly_added {
+                evidence.context_a.insert(a, b);
+                evidence.context_b.insert(b, a);
+            }
+            // Only pairs in newly_added or context neighbors of newly_added can
+            // lose positive > negative on this round. Skip the full BFS when
+            // all newly added pairs are directly reachable and all touched
+            // context entries remain valid.
+            if !needs_prune {
+                for &(a, b) in &newly_added {
+                    let (positive, negative) = evidence.neighbor_counts(a, b);
+                    if positive <= negative {
+                        needs_prune = true;
+                        break;
+                    }
+                    for &neighbor_a in evidence.caller_memberships_a[a]
+                        .iter()
+                        .chain(evidence.callee_memberships_a[a].iter())
+                    {
+                        if let Some(&mapped_b) = evidence.context_a.get(&neighbor_a) {
+                            let (pos, neg) = evidence.neighbor_counts(neighbor_a, mapped_b);
+                            if pos <= neg {
+                                needs_prune = true;
+                                break;
+                            }
+                        }
+                    }
+                    if needs_prune {
+                        break;
+                    }
+                    for &neighbor_b in evidence.caller_memberships_b[b]
+                        .iter()
+                        .chain(evidence.callee_memberships_b[b].iter())
+                    {
+                        if let Some(&mapped_a) = evidence.context_b.get(&neighbor_b) {
+                            let (pos, neg) = evidence.neighbor_counts(mapped_a, neighbor_b);
+                            if pos <= neg {
+                                needs_prune = true;
+                                break;
+                            }
+                        }
+                    }
+                    if needs_prune {
+                        break;
+                    }
+                }
+            }
+            if needs_prune {
+                let pruned = evidence.prune_context(cancelled)?;
+                if !pruned.is_empty() {
+                    let pruned_set: FxHashSet<(usize, usize)> = pruned.iter().copied().collect();
+                    rejected_context.extend(pruned.iter().copied());
+                    // Freed endpoints may have had alternative candidates skipped
+                    // or evicted while they were occupied in context; re-index
+                    // their currently neighbor-supported candidates.
+                    for (pa, pb) in pruned {
+                        if !evidence.anchors_a.contains_key(&pa)
+                            && !evidence.context_a.contains_key(&pa)
+                            && !groups_for_a[pa].is_empty()
+                        {
+                            for (neighbors_a, inverse_b) in [
+                                (&evidence.callers_a[pa], &evidence.caller_memberships_b),
+                                (&evidence.callees_a[pa], &evidence.callee_memberships_b),
+                            ] {
+                                for na in neighbors_a {
+                                    if let Some(&nb) = evidence
+                                        .context_a
+                                        .get(na)
+                                        .or_else(|| evidence.anchors_a.get(na))
+                                    {
+                                        for &b in &inverse_b[nb] {
+                                            if !evidence.anchors_b.contains_key(&b)
+                                                && !evidence.context_b.contains_key(&b)
+                                                && !rejected_context.contains(&(pa, b))
+                                                && !candidate_pool.contains(&(pa, b))
+                                                && share_group(pa, b)
+                                                && body_ok(pa, b, &mut body_ok_cache)
+                                            {
+                                                candidate_pool.insert((pa, b));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !evidence.anchors_b.contains_key(&pb)
+                            && !evidence.context_b.contains_key(&pb)
+                            && !groups_for_b[pb].is_empty()
+                        {
+                            for (neighbors_b, inverse_a) in [
+                                (&evidence.callers_b[pb], &evidence.caller_memberships_a),
+                                (&evidence.callees_b[pb], &evidence.callee_memberships_a),
+                            ] {
+                                for nb in neighbors_b {
+                                    if let Some(&na) = evidence
+                                        .context_b
+                                        .get(nb)
+                                        .or_else(|| evidence.anchors_b.get(nb))
+                                    {
+                                        for &a in &inverse_a[na] {
+                                            if !evidence.anchors_a.contains_key(&a)
+                                                && !evidence.context_a.contains_key(&a)
+                                                && !rejected_context.contains(&(a, pb))
+                                                && !candidate_pool.contains(&(a, pb))
+                                                && share_group(a, pb)
+                                                && body_ok(a, pb, &mut body_ok_cache)
+                                            {
+                                                candidate_pool.insert((a, pb));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    frontier.extend(
+                        newly_added
+                            .into_iter()
+                            .filter(|pair| !pruned_set.contains(pair)),
+                    );
+                    continue;
+                }
+            }
+            frontier = newly_added;
         }
         // Assignment may reject tentative context. Retry using only surviving
         // context; this loop strictly decreases the context set on every retry.
@@ -1389,21 +1660,27 @@ impl MatchingEngine {
         // ambiguous A could consume the only strong counterpart of a later A.
         // Global best-first assignment preserves determinism while removing that
         // directional bias.
-        let mut scored = Vec::new();
-        for (idx_a, func_a) in functions_a.iter().enumerate() {
-            if cancelled() {
-                return false;
-            }
-            if used_a.contains(&idx_a) {
-                continue;
-            }
-            let Some(key_a) = &keys_a[idx_a] else {
-                continue;
-            };
-            if let Some(candidates) = key_map_b.get(key_a) {
+        let work: Vec<(usize, &[usize])> = functions_a
+            .iter()
+            .enumerate()
+            .filter_map(|(idx_a, _)| {
+                if used_a.contains(&idx_a) {
+                    return None;
+                }
+                let key_a = keys_a[idx_a].as_ref()?;
+                let candidates = key_map_b.get(key_a)?;
+                Some((idx_a, candidates.as_slice()))
+            })
+            .collect();
+
+        let scored_batches: Result<Vec<Vec<Candidate>>, ()> = work
+            .par_iter()
+            .map(|&(idx_a, candidates)| {
+                let func_a = &functions_a[idx_a];
+                let mut local = Vec::new();
                 for &idx in candidates {
                     if cancelled() {
-                        return false;
+                        return Err(());
                     }
                     if !used_b.contains(&idx) && evidence.allows(idx_a, idx) {
                         let (similarity, details) =
@@ -1422,7 +1699,7 @@ impl MatchingEngine {
                             );
                             let pairing_score =
                                 evidence.pairing_score(idx_a, idx, body_pairing_score);
-                            scored.push(Candidate {
+                            local.push(Candidate {
                                 a: idx_a,
                                 b: idx,
                                 similarity,
@@ -1433,8 +1710,14 @@ impl MatchingEngine {
                         }
                     }
                 }
-            }
-        }
+                Ok(local)
+            })
+            .collect();
+        let Ok(scored_batches) = scored_batches else {
+            return false;
+        };
+        let mut scored: Vec<Candidate> = scored_batches.into_iter().flatten().collect();
+        scored.sort_unstable_by_key(|candidate| (candidate.a, candidate.b));
         for candidate in assign_candidates(scored) {
             if !used_a.contains(&candidate.a) && !used_b.contains(&candidate.b) {
                 Self::push_match(
@@ -1701,6 +1984,9 @@ impl MatchingEngine {
                 candidates.into_iter().map(|a| (a, b)).collect()
             })
             .collect();
+        if cancelled() {
+            bail!("function matching cancelled");
+        }
         let pairs: FxHashSet<_> = forward.into_iter().chain(reverse).flatten().collect();
         let candidates: Vec<_> = pairs.into_iter().collect();
         let candidates: Vec<_> = candidates
@@ -2429,5 +2715,54 @@ mod tests {
         assert!(matches
             .iter()
             .all(|matched| matched.function_a.address != 0x1000_1000));
+    }
+
+    #[test]
+    fn incremental_context_prunes_non_reciprocal_unreachable_pairs() {
+        // Incomplete analysis can leave a caller edge on a duplicate callee
+        // without the matching callee edge on the anchor. prune_context walks
+        // anchor callers/callees, so incremental refinement must not keep an
+        // unreachable tentative correspondence.
+        let mut a = vec![
+            spp_function("anchor", 0x1000, "9"),
+            spp_function("sub_1100", 0x1100, "1"),
+            spp_function("sub_1101", 0x1101, "1"),
+            spp_function("sub_1200", 0x1200, "2"),
+            spp_function("sub_1201", 0x1201, "2"),
+        ];
+        let mut b = vec![
+            spp_function("anchor", 0x2000, "9"),
+            spp_function("sub_2100", 0x2100, "1"),
+            spp_function("sub_2101", 0x2101, "1"),
+            spp_function("sub_2200", 0x2200, "2"),
+            spp_function("sub_2201", 0x2201, "2"),
+        ];
+        // Duplicate call-graph degrees so none of the sub_* functions is a
+        // unique exact anchor; only `anchor` is seeded. Give sub_1100/sub_2100
+        // a one-way caller link to `anchor` (anchor has no outgoing callee edge)
+        // and reciprocal edges to sub_1200/sub_2200.
+        a[1].callers = vec![0x1000];
+        a[1].callees = vec![0x1200];
+        a[2].callers = vec![0x1201];
+        a[2].callees = vec![0x1201];
+        a[3].callers = vec![0x1100];
+        a[4].callers = vec![0x1101];
+        b[1].callers = vec![0x2000];
+        b[1].callees = vec![0x2200];
+        b[2].callers = vec![0x2201];
+        b[2].callees = vec![0x2201];
+        b[3].callers = vec![0x2100];
+        b[4].callers = vec![0x2101];
+        crate::BinaryDiffEngine::preprocess_functions(&mut a);
+        crate::BinaryDiffEngine::preprocess_functions(&mut b);
+
+        let matches = MatchingEngine::new().match_functions(&a, &b).unwrap();
+        // Because the anchor edge is non-reciprocal, (sub_1100, sub_2100) is
+        // pruned from tentative context and sub_1200 receives zero support.
+        let leaf = matches
+            .iter()
+            .find(|m| m.function_a.address == 0x1200)
+            .expect("leaf matched");
+        assert_eq!(leaf.details.neighbor_support, 0);
     }
 }

@@ -20,6 +20,7 @@ pub(crate) struct FunctionFeatures {
     topology_edges: FxHashMap<(u64, u64), usize>,
     cfg_node_count: usize,
     cfg_internal_edge_count: usize,
+    has_any_edge: bool,
     constants: FxHashSet<String>,
     strings: FxHashSet<String>,
 }
@@ -86,8 +87,10 @@ fn histogram_overlap<K: Eq + Hash>(a: &FxHashMap<K, usize>, b: &FxHashMap<K, usi
     if total == 0 {
         return 0.0;
     }
-    a.iter()
-        .map(|(key, n)| n.min(b.get(key).unwrap_or(&0)))
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    small
+        .iter()
+        .map(|(key, n)| n.min(large.get(key).unwrap_or(&0)))
         .sum::<usize>() as f64
         / total as f64
 }
@@ -180,29 +183,73 @@ fn is_generated_address_symbol(operand: &str, token_type: Option<u8>) -> bool {
     }
 }
 
+fn push_ascii_lowercase(out: &mut String, s: &str) {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+        out.push_str(s);
+    } else {
+        out.reserve(s.len());
+        for ch in s.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+}
+
 /// Normalize operands Binary Ninja explicitly classified as addresses without
 /// guessing from magnitude. A large IntegerToken may be a security-relevant
 /// bound or mask and therefore remains literal.
-fn normalized_operand(operand: &str, token_type: Option<u8>) -> String {
-    let normalized = operand.trim().to_ascii_lowercase();
+fn write_normalized_operand(out: &mut String, operand: &str, token_type: Option<u8>) {
     // BNInstructionTextTokenType values for PossibleAddressToken,
     // CodeRelativeAddressToken, and analysis-generated AddressDisplayToken.
-    if matches!(token_type, Some(5 | 10 | 68))
-        || is_generated_address_symbol(&normalized, token_type)
-    {
-        return "<address>".to_string();
+    if matches!(token_type, Some(5 | 10 | 68)) {
+        out.push_str("<address>");
+        return;
     }
-    normalized
+    let trimmed = operand.trim();
+    let start = out.len();
+    push_ascii_lowercase(out, trimmed);
+    if is_generated_address_symbol(&out[start..], token_type) {
+        out.truncate(start);
+        out.push_str("<address>");
+    }
 }
 
 pub(crate) fn normalized_instruction_content(instruction: &crate::InstructionInfo) -> String {
-    let mut key = normalized_mnemonic(&instruction.mnemonic);
+    let mut key = String::with_capacity(instruction.mnemonic.len() + instruction.operands.len() * 8);
+    push_ascii_lowercase(&mut key, instruction.mnemonic.trim());
     for (index, operand) in instruction.operands.iter().enumerate() {
         key.push('\u{1f}');
-        key.push_str(&normalized_operand(
+        write_normalized_operand(
+            &mut key,
             operand,
             instruction.operand_types.get(index).copied(),
-        ));
+        );
+    }
+    key
+}
+
+/// Like `normalized_instruction_content`, replacing contextual operands with
+/// `"<context>"` without cloning the `InstructionInfo`.
+pub(crate) fn normalized_instruction_content_with_context(
+    instruction: &crate::InstructionInfo,
+    is_contextual: impl Fn(usize) -> bool,
+) -> String {
+    let mut key = String::with_capacity(instruction.mnemonic.len() + instruction.operands.len() * 8);
+    push_ascii_lowercase(&mut key, instruction.mnemonic.trim());
+    for (index, operand) in instruction.operands.iter().enumerate() {
+        key.push('\u{1f}');
+        if is_contextual(index) {
+            write_normalized_operand(
+                &mut key,
+                "<context>",
+                instruction.operand_types.get(index).copied(),
+            );
+        } else {
+            write_normalized_operand(
+                &mut key,
+                operand,
+                instruction.operand_types.get(index).copied(),
+            );
+        }
     }
     key
 }
@@ -453,15 +500,20 @@ impl DiffAlgorithms {
         let mut constants = FxHashSet::default();
         let mut strings: FxHashSet<_> = func.strings.iter().cloned().collect();
 
+        let mut has_any_edge = false;
         for block in &func.basic_blocks {
+            if !block.edges.is_empty() {
+                has_any_edge = true;
+            }
             *bb_mnemonic_counts
                 .entry(block.mnemonic_hash.clone())
                 .or_insert(0) += 1;
         }
+        let mut instruction_sequence = Vec::with_capacity(func.instructions.len());
         for instruction in &func.instructions {
-            *instruction_content_counts
-                .entry(normalized_instruction_content(instruction))
-                .or_insert(0) += 1;
+            let normalized = normalized_instruction_content(instruction);
+            instruction_sequence.push(stable_hash(&normalized));
+            *instruction_content_counts.entry(normalized).or_insert(0) += 1;
             for operand in &instruction.operands {
                 let raw = operand.trim_start_matches('#');
                 let value = if let Some(hex) = raw.strip_prefix("0x") {
@@ -492,11 +544,6 @@ impl DiffAlgorithms {
             .filter(|target| block_addresses.contains(target))
             .count();
 
-        let instruction_sequence: Vec<_> = func
-            .instructions
-            .iter()
-            .map(|instruction| stable_hash(&normalized_instruction_content(instruction)))
-            .collect();
         let mut instruction_pairs = FxHashMap::default();
         for pair in instruction_sequence.windows(2) {
             *instruction_pairs.entry((pair[0], pair[1])).or_insert(0) += 1;
@@ -511,6 +558,7 @@ impl DiffAlgorithms {
             instruction_content_counts,
             cfg_node_count: func.basic_blocks.len(),
             cfg_internal_edge_count,
+            has_any_edge,
             constants,
             strings,
         }
@@ -550,9 +598,10 @@ impl DiffAlgorithms {
             if count_a == 0 || count_b == 0 {
                 return 0.0;
             }
-            let matched: usize = a
+            let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+            let matched: usize = small
                 .iter()
-                .map(|(key, count)| count.min(b.get(key).unwrap_or(&0)))
+                .map(|(key, count)| count.min(large.get(key).unwrap_or(&0)))
                 .sum();
             matched as f64 / count_a.max(count_b) as f64
         };
@@ -573,10 +622,16 @@ impl DiffAlgorithms {
         let pair_count_a = features_a.instruction_sequence.len().saturating_sub(1);
         let pair_count_b = features_b.instruction_sequence.len().saturating_sub(1);
         let instruction_similarity = if pair_count_a.max(pair_count_b) > 0 {
-            let overlap: usize = features_a
-                .instruction_pairs
+            let (small, large) = if features_a.instruction_pairs.len()
+                <= features_b.instruction_pairs.len()
+            {
+                (&features_a.instruction_pairs, &features_b.instruction_pairs)
+            } else {
+                (&features_b.instruction_pairs, &features_a.instruction_pairs)
+            };
+            let overlap: usize = small
                 .iter()
-                .map(|(key, count)| count.min(features_b.instruction_pairs.get(key).unwrap_or(&0)))
+                .map(|(key, count)| count.min(large.get(key).unwrap_or(&0)))
                 .sum();
             0.5 * instruction_multiset
                 + 0.5 * overlap as f64 / pair_count_a.max(pair_count_b) as f64
@@ -619,8 +674,7 @@ impl DiffAlgorithms {
         }
         // Names help generate and validate pairings, but they are not part of
         // body similarity. An exact body that was renamed must remain exact.
-        let has_edges = |f: &FunctionInfo| f.basic_blocks.iter().any(|bb| !bb.edges.is_empty());
-        if has_edges(func_a) || has_edges(func_b) {
+        if features_a.has_any_edge || features_b.has_any_edge {
             weighted_sum += edge_similarity * 0.10;
             total_weight += 0.10;
         }
@@ -646,10 +700,16 @@ impl DiffAlgorithms {
     }
 
     pub(crate) fn instruction_content_overlap(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
-        let overlap: usize = a
-            .instruction_content_counts
+        let (small, large) = if a.instruction_content_counts.len()
+            <= b.instruction_content_counts.len()
+        {
+            (&a.instruction_content_counts, &b.instruction_content_counts)
+        } else {
+            (&b.instruction_content_counts, &a.instruction_content_counts)
+        };
+        let overlap: usize = small
             .iter()
-            .map(|(key, count)| count.min(b.instruction_content_counts.get(key).unwrap_or(&0)))
+            .map(|(key, count)| count.min(large.get(key).unwrap_or(&0)))
             .sum();
         let count = a
             .instruction_sequence
