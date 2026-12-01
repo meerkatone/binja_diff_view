@@ -15,7 +15,7 @@
   "platforms": [
     "Darwin"
   ],
-  "version": "0.1.10",
+  "version": "0.1.11",
   "author": "meerkatone",
-  "minimumbinaryninjaversion": 11209
+  "minimumbinaryninjaversion": 11251
 }
