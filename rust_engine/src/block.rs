@@ -15,8 +15,10 @@
 //! `cosmetic`, not `changed`.
 
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHasher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use crate::il::{
     canonical_line, diff_il_lines_with_variables, semantic_similarity_keys, variable_map_for_lines,
@@ -124,11 +126,17 @@ pub struct BlockLineDiff {
 /// and the trimmed rendered text (for equal-vs-cosmetic).
 struct Prep {
     canon_lines: Vec<String>,
-    line_counts: Option<HashMap<String, usize>>,
+    line_counts: Option<FxHashMap<u64, usize>>,
     canon_key: String,
     text_key: String,
     succs: Vec<usize>,
     preds: Vec<usize>,
+}
+
+fn line_hash(line: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    line.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn prepare(
@@ -220,9 +228,9 @@ fn prepare_line_counts(prep: &mut HashMap<usize, Prep>, matched: &HashSet<usize>
         if matched.contains(id) || block.canon_lines.len() < MIN_LINES_FOR_BOUND {
             continue;
         }
-        let mut counts = HashMap::new();
+        let mut counts = FxHashMap::default();
         for line in &block.canon_lines {
-            *counts.entry(line.clone()).or_insert(0) += 1;
+            *counts.entry(line_hash(line)).or_insert(0) += 1;
         }
         block.line_counts = Some(counts);
     }
@@ -258,6 +266,19 @@ fn status_of(pa: &Prep, pb: &Prep) -> BlockStatus {
 fn successors_equal(pa: &Prep, pb: &Prep, mapping: &HashMap<usize, usize>) -> bool {
     if pa.succs.len() != pb.succs.len() {
         return false;
+    }
+    match pa.succs.len() {
+        0 => return true,
+        1 => return mapping.get(&pa.succs[0]).copied() == Some(pb.succs[0]),
+        2 => {
+            let (Some(&a0), Some(&a1)) = (mapping.get(&pa.succs[0]), mapping.get(&pa.succs[1]))
+            else {
+                return false;
+            };
+            let (b0, b1) = (pb.succs[0], pb.succs[1]);
+            return (a0 == b0 && a1 == b1) || (a0 == b1 && a1 == b0);
+        }
+        _ => {}
     }
     let Some(mut targets_a): Option<Vec<usize>> = pa
         .succs
@@ -314,11 +335,13 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
     let ids_a: Vec<usize> = {
         let mut v: Vec<usize> = req.a.blocks.iter().map(|b| b.index).collect();
         v.sort_unstable();
+        v.dedup();
         v
     };
     let ids_b: Vec<usize> = {
         let mut v: Vec<usize> = req.b.blocks.iter().map(|b| b.index).collect();
         v.sort_unstable();
+        v.dedup();
         v
     };
 
@@ -397,11 +420,14 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
                         if matched_b.contains(&cb) || !prep_b.contains_key(&cb) {
                             continue;
                         }
-                        if maximum_line_similarity(&prep_a[&ca], &prep_b[&cb]) < req.threshold {
-                            continue;
-                        }
-                        let sim =
-                            cached_line_similarity(&mut similarity_cache, &prep_a, &prep_b, ca, cb);
+                        let sim = if let Some(&cached) = similarity_cache.get(&(ca, cb)) {
+                            cached
+                        } else {
+                            if maximum_line_similarity(&prep_a[&ca], &prep_b[&cb]) < req.threshold {
+                                continue;
+                            }
+                            cached_line_similarity(&mut similarity_cache, &prep_a, &prep_b, ca, cb)
+                        };
                         if sim < req.threshold {
                             continue;
                         }
@@ -429,10 +455,14 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
             if matched_b.contains(&b) {
                 continue;
             }
-            if maximum_line_similarity(&prep_a[&a], &prep_b[&b]) < req.threshold {
-                continue;
-            }
-            let sim = cached_line_similarity(&mut similarity_cache, &prep_a, &prep_b, a, b);
+            let sim = if let Some(&cached) = similarity_cache.get(&(a, b)) {
+                cached
+            } else {
+                if maximum_line_similarity(&prep_a[&a], &prep_b[&b]) < req.threshold {
+                    continue;
+                }
+                cached_line_similarity(&mut similarity_cache, &prep_a, &prep_b, a, b)
+            };
             if sim < req.threshold {
                 continue;
             }
@@ -642,9 +672,9 @@ mod tests {
                 prepare(&function, &HashMap::new(), &HashMap::new(), &HashMap::new())
                     .remove(&0)
                     .map(|mut block| {
-                        let mut counts = HashMap::new();
+                        let mut counts = FxHashMap::default();
                         for line in &block.canon_lines {
-                            *counts.entry(line.clone()).or_insert(0) += 1;
+                            *counts.entry(line_hash(line)).or_insert(0) += 1;
                         }
                         block.line_counts = Some(counts);
                         block
@@ -1149,5 +1179,23 @@ mod tests {
         let d = block_diff(&r);
         assert_eq!(d.pairs.len(), 1);
         assert_eq!(d.pairs[0].status, BlockStatus::Equal);
+    }
+
+    #[test]
+    fn duplicate_block_indices_are_deduplicated() {
+        let a = func(vec![
+            block(0, vec![tline("entry")], vec![1]),
+            block(1, vec![tline("old_body")], vec![]),
+            block(1, vec![tline("body")], vec![]),
+        ]);
+        let b = func(vec![
+            block(0, vec![tline("entry")], vec![1]),
+            block(1, vec![tline("body")], vec![]),
+        ]);
+        let d = block_diff(&req(a, b));
+        assert_eq!(d.pairs.len(), 2);
+        assert!(d.only_a.is_empty());
+        assert!(d.only_b.is_empty());
+        assert!((d.similarity - 1.0).abs() < 1e-9);
     }
 }

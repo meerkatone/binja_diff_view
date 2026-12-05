@@ -59,7 +59,10 @@ pub(crate) fn find_review_suggestions(
     for (index, function) in unmatched_b.iter().enumerate() {
         for &caller in &function.callers {
             if witnesses_b.contains_key(&caller) {
-                by_caller.entry(caller).or_default().push(index);
+                let bucket = by_caller.entry(caller).or_default();
+                if bucket.last() != Some(&index) {
+                    bucket.push(index);
+                }
             }
         }
     }
@@ -116,6 +119,9 @@ pub(crate) fn find_review_suggestions(
             for &b_index in bucket {
                 if cancelled() {
                     bail!("function suggestion cancelled");
+                }
+                if candidates.contains_key(&(a_index, b_index)) {
+                    continue;
                 }
                 let Some(&target_index) = indices_b.get(&unmatched_b[b_index].address) else {
                     continue;
@@ -414,5 +420,48 @@ mod tests {
         )
         .unwrap();
         assert!(suggestions.is_empty());
+    }
+
+    #[test]
+    fn duplicate_caller_entries_do_not_inflate_caller_bucket() {
+        let mut result = BinaryDiffEngine::new()
+            .perform_diff_json(REFERENCE, TARGET)
+            .unwrap();
+        result
+            .matched_functions
+            .retain(|matched| matched.function_a.address != 0x1000005ac);
+        let (a, mut b) = inputs();
+        result.unmatched_functions_a.extend(
+            a.iter()
+                .filter(|function| function.address == 0x1000005ac)
+                .map(FunctionInfo::slimmed_clone),
+        );
+        result.unmatched_functions_b.extend(
+            b.iter()
+                .filter(|function| function.address == 0x1000004c4)
+                .map(FunctionInfo::slimmed_clone),
+        );
+        let mut unmatched_b = result.unmatched_functions_b.clone();
+        // Repeat the same caller address beyond MAX_CALLER_BUCKET (64) to verify
+        // deduplication prevents falsely dropping the suggestion.
+        let caller = unmatched_b[0].callers[0];
+        unmatched_b[0].callers = vec![caller; 70];
+        b.iter_mut()
+            .find(|f| f.address == unmatched_b[0].address)
+            .unwrap()
+            .callers = vec![caller; 70];
+
+        let suggestions = find_review_suggestions(
+            &a,
+            None,
+            &b,
+            None,
+            &result.matched_functions,
+            &result.unmatched_functions_a,
+            &unmatched_b,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(suggestions.len(), 1);
     }
 }

@@ -75,7 +75,9 @@ totals follow binary IDs and pair direction, and that repeated publications or
 multiple edges replace totals rather than accumulate them. They also check
 that family, lineage, and transition cells apply one rule for an unchanged
 match: the engine's content state when present, otherwise similarity of at
-least 0.9995.
+least 0.9995. They also verify that prerelease suffixes only apply immediately
+after a shared version number (so `v1.0 < v1.1-rc1 < v1.1`), and that a
+non-mutual heuristic link inside an already-merged family is recorded once.
 
 The JSON-text test checks the serializer used for every document that
 carries names or token text. A byte sequence that is not valid UTF-8 must be
@@ -95,7 +97,9 @@ ctest --test-dir build -R '^binja_diff_(token_emphasis|corpus_persistence)_tests
 Token-emphasis tests cover repeated operands, visible and hidden address
 columns, the extracted empty separator, linear indentation, comments, and span
 text mismatches. Persistence tests reject outdated patch signatures and clear
-their classifications. Rendering changes also require the desktop checks below.
+their classifications, and reject manifests with out-of-range mode/pair-state
+enums or edges referencing unknown binaries even when the envelope checksum
+matches. Rendering changes also require the desktop checks below.
 
 ## Focused diff and corpus GUI checks
 

@@ -402,13 +402,13 @@ class DiffEngine
 	// cache budget can decline.
 	using PersistenceCheck = std::function<bool()>;
 	bool commitIfCurrent(QSaveFile& file, const PersistenceCheck& stillCurrent) const;
-	void storePersistentBinaryExtraction(BinaryViewRef view, const std::string& extraction,
+	bool storePersistentBinaryExtraction(BinaryViewRef view, const std::string& extraction,
 	    const PersistenceCheck& stillCurrent) const;
 	BinaryExtractionRef extractBinaryForMatchCached(BinaryViewRef view,
 	    BinaryNinja::Ref<BinaryNinja::BackgroundTask> task, const char* side);
 	std::optional<FunctionMatchMaps> loadPersistentFunctionMatches(
 	    BinaryViewRef a, BinaryViewRef b) const;
-	void storePersistentFunctionMatches(BinaryViewRef a, BinaryViewRef b,
+	bool storePersistentFunctionMatches(BinaryViewRef a, BinaryViewRef b,
 	    const FunctionMatchMaps& maps, const PersistenceCheck& stillCurrent) const;
 	mutable std::mutex m_matchMutex;
 	KeyedWorkGate<MatchKey> m_matchWork;

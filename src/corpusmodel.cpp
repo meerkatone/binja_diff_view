@@ -58,15 +58,14 @@ std::string significantDigits(const std::string& value)
 	return first == std::string::npos ? "0" : value.substr(first);
 }
 
-bool prereleaseRemainder(const std::vector<ReleaseNameToken>& tokens, size_t start)
+bool immediatePrerelease(const std::vector<ReleaseNameToken>& tokens, size_t index)
 {
-	std::string remainder;
-	for (size_t index = start; index < tokens.size(); index++)
-		remainder += tokens[index].value;
+	if (index >= tokens.size() || tokens[index].numeric)
+		return false;
 	static const std::vector<std::string> markers {
 	    "alpha", "beta", "preview", "pre", "rc", "dev", "snapshot"};
-	return std::any_of(markers.begin(), markers.end(), [&remainder](const std::string& marker) {
-		return remainder.find(marker) != std::string::npos;
+	return std::any_of(markers.begin(), markers.end(), [&](const std::string& marker) {
+		return tokens[index].value.find(marker) != std::string::npos;
 	});
 }
 
@@ -89,8 +88,8 @@ bool naturalReleaseNameLess(const std::string& left, const std::string& right)
 		// different suffixes; otherwise the comparator can form a cycle.
 		if (index && leftTokens[index - 1].numeric && rightTokens[index - 1].numeric)
 		{
-			bool leftPrerelease = prereleaseRemainder(leftTokens, index);
-			bool rightPrerelease = prereleaseRemainder(rightTokens, index);
+			bool leftPrerelease = immediatePrerelease(leftTokens, index);
+			bool rightPrerelease = immediatePrerelease(rightTokens, index);
 			if (leftPrerelease != rightPrerelease) return leftPrerelease;
 		}
 		if (index == common) break;
@@ -549,7 +548,8 @@ std::vector<FunctionFamily> buildConstrainedFamilies(CorpusMode mode,
 			if (!mutual)
 			{
 				families[sourceIndex].rejectedLinks.push_back(link);
-				families[targetIndex].rejectedLinks.push_back(link);
+				if (targetIndex != sourceIndex)
+					families[targetIndex].rejectedLinks.push_back(link);
 				families[sourceIndex].ambiguous = true;
 				families[targetIndex].ambiguous = true;
 				continue;

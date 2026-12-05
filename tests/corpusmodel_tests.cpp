@@ -455,10 +455,59 @@ static void testUnchangedContentRuleIsShared()
 	    == FunctionTransitionState::Modified);
 }
 
+static void testNaturalReleaseOrderingLaterPrerelease()
+{
+	// Prerelease suffixes only apply immediately after the shared version
+	// number, never across a later minor version (v1.0 < v1.1-rc1 < v1.1).
+	check(naturalReleaseNameLess("v1.0", "v1.1-rc1"));
+	check(!naturalReleaseNameLess("v1.1-rc1", "v1.0"));
+	check(naturalReleaseNameLess("v1.1-rc1", "v1.1"));
+	check(!naturalReleaseNameLess("v1.1", "v1.1-rc1"));
+	check(naturalReleaseNameLess("v1.1-rc1", "v1.1.0"));
+	std::vector<std::string> names {"v1.1", "v1.1-rc1", "v1.0", "v1.0-rc1"};
+	auto order = naturalReleaseOrder(names);
+	check(order.size() == 4);
+	check(names[order[0]] == "v1.0-rc1");
+	check(names[order[1]] == "v1.0");
+	check(names[order[2]] == "v1.1-rc1");
+	check(names[order[3]] == "v1.1");
+}
+
+static void testNonMutualHeuristicWithinMergedFamilyNotDuplicated()
+{
+	// A and C are already merged via B using Exact links; a non-mutual
+	// heuristic link on (A, C) should record only one rejected link.
+	FunctionOccurrence a {1, 0x1000, "f", 10};
+	FunctionOccurrence b {2, 0x2000, "f", 10};
+	FunctionOccurrence c {3, 0x3000, "f", 10};
+	FunctionOccurrence aOther {1, 0x1100, "g", 10};
+	CorpusPairEvidence ab {{1, 2}, {{a, b, 1.0, 1.0, "Exact", {1, 2}, "Exact"}}, {}, {}};
+	CorpusPairEvidence bc {{2, 3}, {{b, c, 1.0, 1.0, "Exact", {2, 3}, "Exact"}}, {}, {}};
+	CorpusPairEvidence ac {{1, 3},
+	    {{a, c, 0.70, 0.70, "Heuristic", {1, 3}, "Changed"},
+	     {aOther, c, 0.90, 0.90, "Heuristic", {1, 3}, "Changed"}},
+	    {}, {}};
+	auto families = buildConstrainedFamilies(CorpusMode::AllPairs, {1, 2, 3}, {ab, bc, ac});
+	const FunctionFamily* merged = nullptr;
+	for (const auto& family : families)
+		if (family.members.count(1) && family.members.at(1).address == 0x1000)
+			merged = &family;
+	check(merged != nullptr);
+	check(merged->members.size() == 3);
+	size_t rejectedAc = 0;
+	for (const auto& link : merged->rejectedLinks)
+		if (link.source.binary == 1 && link.source.address == 0x1000
+		    && link.target.binary == 3 && link.target.address == 0x3000)
+			rejectedAc++;
+	check(rejectedAc == 1);
+}
+
 int main()
 {
 	testUnchangedContentRuleIsShared();
 	testNaturalReleaseOrdering();
+	testNaturalReleaseOrderingLaterPrerelease();
+	testNonMutualHeuristicWithinMergedFamilyNotDuplicated();
 	testReferencePlan();
 	testLineagePlan();
 	testAllPairsPlanAndLimit();

@@ -833,12 +833,10 @@ impl DiffAlgorithms {
             return "empty".to_string();
         }
 
-        let addr_to_idx: FxHashMap<u64, usize> = func
-            .basic_blocks
-            .iter()
-            .enumerate()
-            .map(|(i, bb)| (bb.address, i))
-            .collect();
+        let mut addr_to_idx: FxHashMap<u64, usize> = FxHashMap::default();
+        for (i, bb) in func.basic_blocks.iter().enumerate() {
+            addr_to_idx.entry(bb.address).or_insert(i);
+        }
 
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -904,12 +902,10 @@ impl DiffAlgorithms {
             return format!("md:empty:{:x}", func.address);
         }
 
-        let addr_to_idx: FxHashMap<u64, usize> = func
-            .basic_blocks
-            .iter()
-            .enumerate()
-            .map(|(i, bb)| (bb.address, i))
-            .collect();
+        let mut addr_to_idx: FxHashMap<u64, usize> = FxHashMap::default();
+        for (i, bb) in func.basic_blocks.iter().enumerate() {
+            addr_to_idx.entry(bb.address).or_insert(i);
+        }
 
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut in_deg = vec![0usize; n];

@@ -16,6 +16,7 @@ use crate::types::{
 };
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 pub struct DiffSecurityAssessments {
@@ -260,17 +261,17 @@ fn context_strings(function: &FunctionInfo) -> FxHashMap<String, String> {
     function
         .strings
         .iter()
-        .cloned()
+        .map(String::as_str)
         .chain(function.instructions.iter().flat_map(|ins| {
             ins.operands
                 .iter()
                 .enumerate()
                 .filter_map(move |(i, operand)| {
-                    contextual_operand(ins, i).then_some(operand.clone())
+                    contextual_operand(ins, i).then_some(operand.as_str())
                 })
         }))
         .map(|s| {
-            let key = context_key(&s).to_ascii_lowercase();
+            let key = context_key(s).to_ascii_lowercase();
             (key, s.to_ascii_lowercase())
         })
         .collect()
@@ -315,7 +316,11 @@ fn join_fact(slot: &mut u8, level: u8) -> bool {
 }
 
 fn observe(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &str, level: u8) {
-    let text = text.to_ascii_lowercase();
+    let text: Cow<'_, str> = if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    };
     let mut hit = |slot: &mut u8, terms: &[&str], label: &str| {
         if contains_any(&text, terms) {
             join_fact(slot, level);
@@ -362,8 +367,10 @@ fn is_guard_instruction(text: &str) -> bool {
     mnemonic == "cmp"
         || mnemonic == "test"
         || matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz")
-        || (mnemonic.starts_with("b."))
-        || (mnemonic.starts_with('j') && mnemonic != "jmp")
+        || mnemonic.starts_with("b.")
+        || (mnemonic.starts_with('j')
+            && !is_call_mnemonic(mnemonic)
+            && !matches!(mnemonic, "j" | "jmp" | "jmpq" | "jmpl" | "jr"))
 }
 
 fn observe_instruction(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &str) {
@@ -1130,5 +1137,21 @@ mod tests {
 
         assert!(!matches[1].security.propagated);
         assert_eq!(matches[1].security.state, SecurityRelevanceState::Unknown);
+    }
+
+    #[test]
+    fn unconditional_jumps_and_calls_are_not_guard_instructions() {
+        for mnemonic in ["jmp", "jmpq", "jmpl", "j", "jr", "jal", "jalr"] {
+            assert!(
+                !is_guard_instruction(&format!("{mnemonic}\u{1f}target")),
+                "{mnemonic} should not be classified as a guard instruction"
+            );
+        }
+        for mnemonic in ["je", "jne", "jg", "jbe", "cmp", "test", "cbz", "cbnz", "b.eq"] {
+            assert!(
+                is_guard_instruction(&format!("{mnemonic}\u{1f}target")),
+                "{mnemonic} should be classified as a guard instruction"
+            );
+        }
     }
 }

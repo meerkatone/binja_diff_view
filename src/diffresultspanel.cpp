@@ -147,7 +147,10 @@ class ResultModel final : public QAbstractTableModel
 		if (role == Qt::BackgroundRole)
 			return QBrush(row.background);
 		if (role == Qt::ForegroundRole)
-			return QBrush(QColor("#ffffff"));
+			{
+			static const QBrush foreground(Qt::white);
+			return foreground;
+		}
 		if (role == SortRole)
 			return row.hasSort[static_cast<size_t>(index.column())]
 			    ? QVariant(row.sort[static_cast<size_t>(index.column())]) : QVariant();
@@ -199,6 +202,7 @@ class ResultProxyModel final : public QSortFilterProxyModel
 	}
 	void setCriteria(QString query, const QString& filter, bool changedOnly, bool ambiguousOnly)
 	{
+		beginFilterChange();
 		m_changedOnly = changedOnly;
 		m_ambiguousOnly = ambiguousOnly;
 		m_query = std::move(query);
@@ -236,7 +240,6 @@ class ResultProxyModel final : public QSortFilterProxyModel
 		}
 		else
 			m_filterKind = FilterKind::All;
-		beginFilterChange();
 		endFilterChange();
 	}
 
@@ -580,12 +583,14 @@ DiffResultsPanel::DiffResultsPanel(ViewFrame* left, ViewFrame* right, QWidget* p
 	});
 	connect(&controller, &DiffController::matchActivationFinished, this,
 	    [this](ViewFrame* leftFrame, ViewFrame* rightFrame, const QString& status) {
-		if (leftFrame == m_left && rightFrame == m_right)
+		if ((leftFrame == m_left && rightFrame == m_right)
+		    || (leftFrame == m_right && rightFrame == m_left))
 			m_status->setText(status);
 	    });
 	connect(&controller, &DiffController::symbolPortFinished, this,
 	    [this](ViewFrame* leftFrame, ViewFrame* rightFrame, bool, const QString& message) {
-		if (leftFrame == m_left && rightFrame == m_right)
+		if ((leftFrame == m_left && rightFrame == m_right)
+		    || (leftFrame == m_right && rightFrame == m_left))
 			m_status->setText(message);
 	});
 }
@@ -689,17 +694,26 @@ void DiffResultsPanel::refresh()
 		if (match.contentMatch == "Exact")
 		{
 			row.text[StateColumn] = "Matched";
-			row.background = QColor("#1f4a1f").lighter(150);
+			{
+			static const QColor background = QColor("#1f4a1f").lighter(150);
+			row.background = background;
+		}
 		}
 		else if (match.contentMatch == "Cosmetic")
 		{
 			row.text[StateColumn] = "Cosmetic";
-			row.background = QColor("#1f344a").lighter(150);
+			{
+			static const QColor background = QColor("#1f344a").lighter(150);
+			row.background = background;
+		}
 		}
 		else
 		{
 			row.text[StateColumn] = "Changed";
-			row.background = QColor("#4a401f").lighter(150);
+			{
+			static const QColor background = QColor("#4a401f").lighter(150);
+			row.background = background;
+		}
 		}
 		row.text[FunctionAColumn] = functionLabel(match.a, displayNamesA);
 		row.text[FunctionBColumn] = functionLabel(match.b, displayNamesB);
@@ -776,7 +790,10 @@ void DiffResultsPanel::refresh()
 		ResultRow row;
 		const auto& displayNames = sideA ? displayNamesA : displayNamesB;
 		row.text[StateColumn] = sideA ? "A only" : "B only";
-		row.background = QColor("#4a1f1f").lighter(150);
+		{
+			static const QColor background = QColor("#4a1f1f").lighter(150);
+			row.background = background;
+		}
 		row.text[sideA ? FunctionAColumn : FunctionBColumn] =
 		    functionLabel(function, displayNames);
 		row.text[MatchTypeColumn] = function.suggestedCounterpartAddress

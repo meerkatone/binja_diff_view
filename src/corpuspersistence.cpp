@@ -332,22 +332,39 @@ CorpusManifest manifestFromPayload(const json& payload)
 	manifest.schemaVersion = payload.at("schema_version").get<uint32_t>();
 	if (manifest.schemaVersion != 1)
 		throw std::runtime_error("unsupported corpus manifest schema");
+	std::set<CorpusBinaryId> binaryIds;
 	for (const auto& value : payload.at("binaries"))
-		manifest.binaries.push_back({value.at("id").get<CorpusBinaryId>(),
+	{
+		CorpusBinaryId id = value.at("id").get<CorpusBinaryId>();
+		binaryIds.insert(id);
+		manifest.binaries.push_back({id,
 		    value.value("display_name", ""), value.value("persistent_identity", ""),
 		    value.value("function_count", size_t {0}),
 		    value.value("instruction_count", size_t {0}), value.value("dirty", false)});
-	manifest.plan.mode = static_cast<CorpusMode>(payload.at("mode").get<int>());
+	}
+	int rawMode = payload.at("mode").get<int>();
+	if (rawMode < static_cast<int>(CorpusMode::Reference)
+	    || rawMode > static_cast<int>(CorpusMode::AllPairs))
+		throw std::runtime_error("invalid corpus mode");
+	manifest.plan.mode = static_cast<CorpusMode>(rawMode);
 	manifest.plan.binaryOrder = payload.at("binary_order").get<std::vector<CorpusBinaryId>>();
+	std::set<CorpusBinaryId> orderedIds(
+	    manifest.plan.binaryOrder.begin(), manifest.plan.binaryOrder.end());
 	if (payload.contains("reference"))
 		manifest.plan.reference = payload.at("reference").get<CorpusBinaryId>();
 	manifest.plan.referenceOverlay = payload.value("reference_overlay", false);
 	for (const auto& value : payload.at("edges"))
 	{
 		CorpusEdgeKey edge = edgeFromJson(value);
+		if (!binaryIds.count(edge.source) || !binaryIds.count(edge.target)
+		    || !orderedIds.count(edge.source) || !orderedIds.count(edge.target))
+			throw std::runtime_error("corpus edge references unknown binary");
 		manifest.plan.edges.push_back(edge);
-		manifest.pairStates[edge] = static_cast<CorpusPairState>(
-		    value.value("state", static_cast<int>(CorpusPairState::Queued)));
+		int rawState = value.value("state", static_cast<int>(CorpusPairState::Queued));
+		if (rawState < static_cast<int>(CorpusPairState::Queued)
+		    || rawState > static_cast<int>(CorpusPairState::Invalidated))
+			throw std::runtime_error("invalid corpus pair state");
+		manifest.pairStates[edge] = static_cast<CorpusPairState>(rawState);
 		manifest.pairErrors[edge] = value.value("error", "");
 	}
 	manifest.plan.valid = true;

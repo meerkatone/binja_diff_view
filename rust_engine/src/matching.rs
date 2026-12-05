@@ -534,6 +534,7 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let columns = real_columns + rows;
     const MISSING: f64 = 1_000_000.0;
     let mut costs = vec![vec![MISSING; columns]; rows];
+    let mut edge_idx = vec![vec![None; real_columns]; rows];
     for row in &mut costs {
         row[real_columns..].fill(0.0);
     }
@@ -541,9 +542,11 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
     // real pairs makes one additional qualified edge worth more than every
     // possible score difference, giving cardinality strict priority.
     let cardinality_bonus = rows.min(real_columns) as f64 + 1.0;
-    for candidate in &candidates {
-        costs[index_a[&candidate.a]][index_b[&candidate.b]] =
-            -(cardinality_bonus + candidate.pairing_score);
+    for (idx, candidate) in candidates.iter().enumerate() {
+        let r = index_a[&candidate.a];
+        let c = index_b[&candidate.b];
+        costs[r][c] = -(cardinality_bonus + candidate.pairing_score);
+        edge_idx[r][c] = Some(idx);
     }
 
     // Rectangular Hungarian algorithm for minimum cost (rows <= columns).
@@ -598,19 +601,17 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
         }
     }
 
+    let mut slots: Vec<Option<Candidate>> = candidates.into_iter().map(Some).collect();
     let mut selected = Vec::new();
     for column in 1..=real_columns {
         let row = p[column];
         if row == 0 || costs[row - 1][column - 1] >= MISSING {
             continue;
         }
-        let a = side_a[row - 1];
-        let b = side_b[column - 1];
-        if let Some(candidate) = candidates
-            .iter()
-            .find(|candidate| candidate.a == a && candidate.b == b)
-        {
-            selected.push(candidate.clone());
+        if let Some(idx) = edge_idx[row - 1][column - 1] {
+            if let Some(candidate) = slots[idx].take() {
+                selected.push(candidate);
+            }
         }
     }
     selected.sort_by_key(|candidate| (candidate.a, candidate.b));
@@ -1082,30 +1083,80 @@ impl MatchingEngine {
                         &evidence.callee_memberships_b[nb],
                     ),
                 ] {
-                    for &a in members_a {
-                        if cancelled() {
-                            bail!("function matching cancelled");
-                        }
-                        if evidence.anchors_a.contains_key(&a)
-                            || evidence.context_a.contains_key(&a)
-                            || groups_for_a[a].is_empty()
-                        {
-                            continue;
-                        }
+                    if members_a.is_empty() || members_b.is_empty() {
+                        continue;
+                    }
+                    if members_a.len().saturating_mul(members_b.len()) > 64 {
+                        let mut group_to_b: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
                         for &b in members_b {
-                            if cancelled() {
-                                bail!("function matching cancelled");
-                            }
                             if evidence.anchors_b.contains_key(&b)
                                 || evidence.context_b.contains_key(&b)
-                                || rejected_context.contains(&(a, b))
-                                || candidate_pool.contains(&(a, b))
-                                || !share_group(a, b)
+                                || groups_for_b[b].is_empty()
                             {
                                 continue;
                             }
-                            if body_ok(a, b, &mut body_ok_cache) {
-                                candidate_pool.insert((a, b));
+                            for &group_id in groups_for_b[b].as_slice() {
+                                group_to_b.entry(group_id).or_default().push(b);
+                            }
+                        }
+                        if group_to_b.is_empty() {
+                            continue;
+                        }
+                        for &a in members_a {
+                            if cancelled() {
+                                bail!("function matching cancelled");
+                            }
+                            if evidence.anchors_a.contains_key(&a)
+                                || evidence.context_a.contains_key(&a)
+                                || groups_for_a[a].is_empty()
+                            {
+                                continue;
+                            }
+                            for &group_id in groups_for_a[a].as_slice() {
+                                let Some(bs) = group_to_b.get(&group_id) else {
+                                    continue;
+                                };
+                                for &b in bs {
+                                    if cancelled() {
+                                        bail!("function matching cancelled");
+                                    }
+                                    if rejected_context.contains(&(a, b))
+                                        || candidate_pool.contains(&(a, b))
+                                    {
+                                        continue;
+                                    }
+                                    if body_ok(a, b, &mut body_ok_cache) {
+                                        candidate_pool.insert((a, b));
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for &a in members_a {
+                            if cancelled() {
+                                bail!("function matching cancelled");
+                            }
+                            if evidence.anchors_a.contains_key(&a)
+                                || evidence.context_a.contains_key(&a)
+                                || groups_for_a[a].is_empty()
+                            {
+                                continue;
+                            }
+                            for &b in members_b {
+                                if cancelled() {
+                                    bail!("function matching cancelled");
+                                }
+                                if evidence.anchors_b.contains_key(&b)
+                                    || evidence.context_b.contains_key(&b)
+                                    || rejected_context.contains(&(a, b))
+                                    || candidate_pool.contains(&(a, b))
+                                    || !share_group(a, b)
+                                {
+                                    continue;
+                                }
+                                if body_ok(a, b, &mut body_ok_cache) {
+                                    candidate_pool.insert((a, b));
+                                }
                             }
                         }
                     }
@@ -1292,18 +1343,16 @@ impl MatchingEngine {
             }
             frontier = newly_added;
         }
-        // Assignment may reject tentative context. Retry using only surviving
-        // context; this loop strictly decreases the context set on every retry.
-        loop {
-            matches.clear();
-            used_a.clear();
-            used_b.clear();
-            // Reserve binding seeds before any ambiguous phase can consume them.
-            let mut anchors: Vec<_> = evidence.anchors_a.iter().map(|(&a, &b)| (a, b)).collect();
-            anchors.sort_unstable();
-            for (a, b) in anchors {
+        // Precompute binding anchor scores in parallel once; evidence.anchors_a
+        // never changes across context-rejection retries.
+        let mut anchors: Vec<(usize, usize)> =
+            evidence.anchors_a.iter().map(|(&a, &b)| (a, b)).collect();
+        anchors.sort_unstable();
+        let precomputed_anchors: Vec<(usize, usize, f64, MatchDetails, MatchType)> = anchors
+            .par_iter()
+            .map(|&(a, b)| {
                 if cancelled() {
-                    bail!("function matching cancelled");
+                    return Err(anyhow::anyhow!("function matching cancelled"));
                 }
                 let (similarity, details) = DiffAlgorithms::compute_match_details_with_features(
                     &functions_a[a],
@@ -1316,6 +1365,21 @@ impl MatchingEngine {
                 } else {
                     MatchType::Name
                 };
+                Ok((a, b, similarity, details, kind))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        // Assignment may reject tentative context. Retry using only surviving
+        // context; this loop strictly decreases the context set on every retry.
+        loop {
+            matches.clear();
+            used_a.clear();
+            used_b.clear();
+            // Reserve binding seeds before any ambiguous phase can consume them.
+            for &(a, b, similarity, ref details, ref kind) in &precomputed_anchors {
+                if cancelled() {
+                    bail!("function matching cancelled");
+                }
                 Self::push_match(
                     &mut matches,
                     &mut used_a,
@@ -1326,8 +1390,8 @@ impl MatchingEngine {
                     b,
                     similarity,
                     1.0,
-                    details,
-                    kind,
+                    details.clone(),
+                    kind.clone(),
                 );
             }
 
@@ -1756,17 +1820,6 @@ impl MatchingEngine {
     ) -> bool {
         let relaxed_threshold = (self.similarity_threshold - 0.25).max(0.35);
 
-        let addr_to_idx_a: FxHashMap<u64, usize> = functions_a
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.address, i))
-            .collect();
-        let addr_to_idx_b: FxHashMap<u64, usize> = functions_b
-            .iter()
-            .enumerate()
-            .map(|(i, f)| (f.address, i))
-            .collect();
-
         let mut worklist: Vec<(usize, usize)> =
             evidence.anchors_a.iter().map(|(&a, &b)| (a, b)).collect();
         worklist.sort_unstable();
@@ -1782,33 +1835,29 @@ impl MatchingEngine {
             if cancelled() {
                 return false;
             }
-            // Two neighborhoods: callees of the anchors, then callers.
+            // Two deduplicated neighborhoods: callees of the anchors, then callers.
             let neighborhoods = [
-                (
-                    &functions_a[anchor_a].callees,
-                    &functions_b[anchor_b].callees,
-                ),
-                (
-                    &functions_a[anchor_a].callers,
-                    &functions_b[anchor_b].callers,
-                ),
+                (&evidence.callees_a[anchor_a], &evidence.callees_b[anchor_b]),
+                (&evidence.callers_a[anchor_a], &evidence.callers_b[anchor_b]),
             ];
 
             for (neighbors_a, neighbors_b) in neighborhoods {
-                let cand_a: Vec<usize> = neighbors_a
+                let mut cand_a: Vec<usize> = neighbors_a
                     .iter()
-                    .filter_map(|addr| addr_to_idx_a.get(addr).copied())
+                    .copied()
                     .filter(|i| !used_a.contains(i))
                     .collect();
-                let cand_b: Vec<usize> = neighbors_b
+                let mut cand_b: Vec<usize> = neighbors_b
                     .iter()
-                    .filter_map(|addr| addr_to_idx_b.get(addr).copied())
+                    .copied()
                     .filter(|i| !used_b.contains(i))
                     .collect();
 
                 if cand_a.is_empty() || cand_b.is_empty() {
                     continue;
                 }
+                cand_a.sort_unstable();
+                cand_b.sort_unstable();
                 let unique_neighbor = cand_a.len() == 1 && cand_b.len() == 1;
 
                 // Score all pairs in this (small) neighborhood, then accept
@@ -2764,5 +2813,44 @@ mod tests {
             .find(|m| m.function_a.address == 0x1200)
             .expect("leaf matched");
         assert_eq!(leaf.details.neighbor_support, 0);
+    }
+
+    #[test]
+    fn duplicate_callee_edges_do_not_block_unique_neighbor_propagation() {
+        let mut a = vec![
+            spp_function("anchor", 0x1000, "9"),
+            spp_function("sub_1100", 0x1100, "1"),
+        ];
+        let mut b = vec![
+            spp_function("anchor", 0x2000, "9"),
+            spp_function("sub_2100", 0x2100, "1"),
+        ];
+        // Rewrite sub_2100's body heavily so only structurally-forced
+        // call-graph propagation can pair it.
+        b[1].instructions.clear();
+        b[1].instructions.push(InstructionInfo {
+            address: 0x2100,
+            mnemonic: "ret".into(),
+            operands: vec![],
+            operand_types: vec![],
+            bytes: vec![0xc3],
+            length: 1,
+        });
+        // Duplicate callee/caller entries (as from multiple call sites).
+        a[0].callees = vec![0x1100, 0x1100];
+        a[1].callers = vec![0x1000, 0x1000];
+        b[0].callees = vec![0x2100, 0x2100];
+        b[1].callers = vec![0x2000, 0x2000];
+        crate::BinaryDiffEngine::preprocess_functions(&mut a);
+        crate::BinaryDiffEngine::preprocess_functions(&mut b);
+
+        let matches = MatchingEngine::new().match_functions(&a, &b).unwrap();
+        let paired = matches
+            .iter()
+            .find(|m| m.function_a.address == 0x1100 && m.function_b.address == 0x2100);
+        assert!(
+            paired.is_some(),
+            "unique neighbor should still match despite duplicate call-site edges"
+        );
     }
 }

@@ -85,7 +85,8 @@ all-pairs runs, where dozens of cache hits can arrive within milliseconds.
 
 Clean corpora use a small manifest keyed by the ordered persistent BinaryView
 identities and mode. A `QSaveFile` write stores the payload with a SHA-256
-digest. The manifest records plan edges, states, scoring settings, family
+digest, and loading validates mode and pair-state enum ranges as well as edge
+binary membership. The manifest records plan edges, states, scoring settings, family
 thresholds, patch thresholds, and optional patch metadata. Reference choice and
 lineage overlay are part of the manifest key. It does not duplicate
 `FunctionMatchMaps`. Reopening the same clean corpus loads the manifest settings

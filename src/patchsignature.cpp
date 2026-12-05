@@ -4,6 +4,8 @@
 #include <cctype>
 #include <cmath>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "nlohmann/json.hpp"
 
@@ -42,9 +44,10 @@ std::string changedLineText(const std::vector<TokenSpan>& spans,
 	return spans.empty() ? renderedText : joinedSpans(spans);
 }
 
-void appendUnique(std::vector<std::string>& values, const std::string& value)
+void appendUnique(std::vector<std::string>& values,
+	std::unordered_set<std::string>& seen, const std::string& value)
 {
-	if (!value.empty() && std::find(values.begin(), values.end(), value) == values.end())
+	if (!value.empty() && seen.insert(value).second)
 		values.push_back(value);
 }
 
@@ -123,26 +126,26 @@ bool generatedDataSymbol(std::string text)
 	return false;
 }
 
-PatchFeatures collectPatchFeatures(const ExtractedFunction& function,
-	const std::vector<uint64_t>& patchBlocks)
+void collectBlockFeatures(const ExtractedBlock& block, PatchFeatures& features)
 {
-	PatchFeatures features;
-	std::set<uint64_t> selected(patchBlocks.begin(), patchBlocks.end());
-	for (const auto& block : function.blocks)
+	json lines = json::parse(block.linesJson, nullptr, false);
+	if (!lines.is_array())
+		return;
+	for (const auto& line : lines)
 	{
-		if (!selected.count(block.firstAddr))
+		if (!line.is_object())
 			continue;
-		json lines = json::parse(block.linesJson, nullptr, false);
-		if (!lines.is_array())
-			continue;
-		for (const auto& line : lines)
+		std::string rendered = line.value("text", "");
+		const bool renderFromTokens = rendered.empty();
+		if (auto tokensIt = line.find("tokens");
+		    tokensIt != line.end() && tokensIt->is_array())
 		{
-			const json tokens = line.value("tokens", json::array());
-			std::string rendered = line.value("text", "");
-			const bool renderFromTokens = rendered.empty();
+			const json& tokens = *tokensIt;
 			for (size_t index = 0; index < tokens.size(); index++)
 			{
 				const auto& token = tokens[index];
+				if (!token.is_object())
+					continue;
 				const std::string kind = token.value("kind", "");
 				const std::string text = token.value("text", "");
 				if (renderFromTokens)
@@ -160,49 +163,77 @@ PatchFeatures collectPatchFeatures(const ExtractedFunction& function,
 				else if (kind == "dataSymbol")
 				{
 					if (!generatedDataSymbol(text))
-					features.stringReferences.insert(text);
+						features.stringReferences.insert(text);
 				}
-			}
-			// Some HLIL renderers expose imported callees as plain text tokens.
-			// Recover underscore-prefixed call names so patch-core selection does
-			// not expand to the entire function merely because token metadata is
-			// incomplete.
-			for (size_t open = rendered.find('('); open != std::string::npos;
-			     open = rendered.find('(', open + 1))
-			{
-				size_t begin = open;
-				while (begin > 0)
-				{
-					const unsigned char value = rendered[begin - 1];
-					if (!std::isalnum(value) && value != '_')
-						break;
-					begin--;
-				}
-				if (begin < open && rendered[begin] == '_')
-					features.callTargets.insert(rendered.substr(begin, open - begin));
 			}
 		}
+		// Some HLIL renderers expose imported callees as plain text tokens.
+		// Recover underscore-prefixed call names so patch-core selection does
+		// not expand to the entire function merely because token metadata is
+		// incomplete.
+		for (size_t open = rendered.find('('); open != std::string::npos;
+		     open = rendered.find('(', open + 1))
+		{
+			size_t begin = open;
+			while (begin > 0)
+			{
+				const unsigned char value = rendered[begin - 1];
+				if (!std::isalnum(value) && value != '_')
+					break;
+				begin--;
+			}
+			if (begin < open && rendered[begin] == '_')
+				features.callTargets.insert(rendered.substr(begin, open - begin));
+		}
+	}
+}
+
+using BlockFeatureCache = std::unordered_map<size_t, PatchFeatures>;
+
+const PatchFeatures& cachedBlockFeatures(const ExtractedFunction& function,
+	size_t blockIndex, BlockFeatureCache& cache)
+{
+	auto [it, inserted] = cache.try_emplace(blockIndex);
+	if (inserted && blockIndex < function.blocks.size())
+		collectBlockFeatures(function.blocks[blockIndex], it->second);
+	return it->second;
+}
+
+PatchFeatures collectPatchFeatures(const ExtractedFunction& function,
+	const std::vector<size_t>& blockIndices, BlockFeatureCache& cache)
+{
+	PatchFeatures features;
+	std::set<size_t> seen;
+	for (size_t index : blockIndices)
+	{
+		if (index >= function.blocks.size() || !seen.insert(index).second)
+			continue;
+		const PatchFeatures& blockFeatures = cachedBlockFeatures(function, index, cache);
+		features.callTargets.insert(
+		    blockFeatures.callTargets.begin(), blockFeatures.callTargets.end());
+		features.constants.insert(
+		    blockFeatures.constants.begin(), blockFeatures.constants.end());
+		features.stringReferences.insert(
+		    blockFeatures.stringReferences.begin(), blockFeatures.stringReferences.end());
 	}
 	return features;
 }
 
-bool blockContainsAnyCallTarget(const ExtractedBlock& block,
-	const std::set<std::string>& targets)
+bool blockContainsAnyCallTarget(const ExtractedFunction& function, size_t blockIndex,
+	const std::set<std::string>& targets, BlockFeatureCache& cache)
 {
-	if (targets.empty())
+	if (targets.empty() || blockIndex >= function.blocks.size())
 		return false;
-	ExtractedFunction singleBlock;
-	singleBlock.blocks.push_back(block);
-	const auto features = collectPatchFeatures(singleBlock, {block.firstAddr});
-	return std::any_of(features.callTargets.begin(), features.callTargets.end(),
+	const auto& calls = cachedBlockFeatures(function, blockIndex, cache).callTargets;
+	return std::any_of(calls.begin(), calls.end(),
 	    [&targets](const std::string& target) { return targets.count(target) != 0; });
 }
 
-bool blockContainsCallTarget(const ExtractedBlock& block)
+bool blockContainsCallTarget(const ExtractedFunction& function, size_t blockIndex,
+	BlockFeatureCache& cache)
 {
-	ExtractedFunction singleBlock;
-	singleBlock.blocks.push_back(block);
-	return !collectPatchFeatures(singleBlock, {block.firstAddr}).callTargets.empty();
+	return blockIndex < function.blocks.size()
+	    && !cachedBlockFeatures(function, blockIndex, cache).callTargets.empty();
 }
 
 bool securitySensitiveCallTarget(std::string target)
@@ -217,16 +248,17 @@ bool securitySensitiveCallTarget(std::string target)
 	    });
 }
 
-bool blockContainsSecuritySensitiveCall(const ExtractedBlock& block)
+bool blockContainsSecuritySensitiveCall(const ExtractedFunction& function, size_t blockIndex,
+	BlockFeatureCache& cache)
 {
-	ExtractedFunction singleBlock;
-	singleBlock.blocks.push_back(block);
-	const auto calls = collectPatchFeatures(singleBlock, {block.firstAddr}).callTargets;
+	if (blockIndex >= function.blocks.size())
+		return false;
+	const auto& calls = cachedBlockFeatures(function, blockIndex, cache).callTargets;
 	return std::any_of(calls.begin(), calls.end(), securitySensitiveCallTarget);
 }
 
 std::optional<size_t> nearestChangedCallBlock(const ExtractedFunction& function,
-	const std::vector<size_t>& candidates, double relativePosition)
+	const std::vector<size_t>& candidates, double relativePosition, BlockFeatureCache& cache)
 {
 	std::optional<size_t> best;
 	double bestDistance = 2.0;
@@ -243,7 +275,7 @@ std::optional<size_t> nearestChangedCallBlock(const ExtractedFunction& function,
 	for (size_t index : candidates)
 	{
 		if (index >= function.blocks.size()
-		    || !blockContainsCallTarget(function.blocks[index]))
+		    || !blockContainsCallTarget(function, index, cache))
 			continue;
 		const double position = (function.blocks[index].firstAddr - base) / denominator;
 		const double distance = std::abs(position - relativePosition);
@@ -272,12 +304,13 @@ double relativeBlockPosition(const ExtractedFunction& function, size_t index)
 
 void narrowPatchRegionToDistinctiveCalls(PatchSignature& signature,
 	const ExtractedFunction& vulnerable, const ExtractedFunction& fixed,
-	const BlockDiffResult& diff)
+	const BlockDiffResult& diff, BlockFeatureCache& vulnerableCache,
+	BlockFeatureCache& fixedCache)
 {
 	const PatchFeatures vulnerableFeatures = collectPatchFeatures(
-	    vulnerable, signature.vulnerablePatchBlocks);
+	    vulnerable, signature.vulnerablePatchBlockIndices, vulnerableCache);
 	const PatchFeatures fixedFeatures = collectPatchFeatures(
-	    fixed, signature.fixedPatchBlocks);
+	    fixed, signature.fixedPatchBlockIndices, fixedCache);
 	std::set<std::string> vulnerableOnly;
 	std::set<std::string> fixedOnly;
 	std::set_difference(vulnerableFeatures.callTargets.begin(),
@@ -289,22 +322,18 @@ void narrowPatchRegionToDistinctiveCalls(PatchSignature& signature,
 	std::vector<size_t> vulnerableIndices;
 	std::vector<size_t> fixedIndices;
 	for (size_t index : signature.vulnerablePatchBlockIndices)
-		if (index < vulnerable.blocks.size()
-		    && blockContainsAnyCallTarget(vulnerable.blocks[index], vulnerableOnly))
+		if (blockContainsAnyCallTarget(vulnerable, index, vulnerableOnly, vulnerableCache))
 			vulnerableIndices.push_back(index);
 	for (size_t index : signature.fixedPatchBlockIndices)
-		if (index < fixed.blocks.size()
-		    && blockContainsAnyCallTarget(fixed.blocks[index], fixedOnly))
+		if (blockContainsAnyCallTarget(fixed, index, fixedOnly, fixedCache))
 			fixedIndices.push_back(index);
 	if (vulnerableIndices.empty() && fixedIndices.empty())
 	{
 		for (size_t index : diff.onlyA)
-			if (index < vulnerable.blocks.size()
-			    && blockContainsSecuritySensitiveCall(vulnerable.blocks[index]))
+			if (blockContainsSecuritySensitiveCall(vulnerable, index, vulnerableCache))
 				vulnerableIndices.push_back(index);
 		for (size_t index : diff.onlyB)
-			if (index < fixed.blocks.size()
-			    && blockContainsSecuritySensitiveCall(fixed.blocks[index]))
+			if (blockContainsSecuritySensitiveCall(fixed, index, fixedCache))
 				fixedIndices.push_back(index);
 	}
 	if (vulnerableIndices.empty() && fixedIndices.empty())
@@ -313,7 +342,7 @@ void narrowPatchRegionToDistinctiveCalls(PatchSignature& signature,
 	{
 		const double relative = relativeBlockPosition(fixed, fixedIndices.front());
 		if (auto nearest = nearestChangedCallBlock(vulnerable,
-		        signature.vulnerablePatchBlockIndices, relative))
+		        signature.vulnerablePatchBlockIndices, relative, vulnerableCache))
 			vulnerableIndices.push_back(*nearest);
 	}
 	if (fixedIndices.empty() && !vulnerableIndices.empty())
@@ -321,7 +350,7 @@ void narrowPatchRegionToDistinctiveCalls(PatchSignature& signature,
 		const double relative = relativeBlockPosition(
 		    vulnerable, vulnerableIndices.front());
 		if (auto nearest = nearestChangedCallBlock(fixed,
-		        signature.fixedPatchBlockIndices, relative))
+		        signature.fixedPatchBlockIndices, relative, fixedCache))
 			fixedIndices.push_back(*nearest);
 	}
 
@@ -359,7 +388,7 @@ std::string renderedLineText(const json& line)
 
 void appendWholeBlockChanges(PatchSignature& signature,
 	const ExtractedFunction& function, const std::vector<size_t>& blockIndices,
-	bool fixedSide)
+	bool fixedSide, std::unordered_set<std::string>& seenTokens)
 {
 	const std::string prefix = fixedSide ? "fixed: " : "vulnerable: ";
 	for (size_t blockIndex : blockIndices)
@@ -395,12 +424,12 @@ void appendWholeBlockChanges(PatchSignature& signature,
 						continue;
 					recordedToken = true;
 					signature.changedTokenSpans++;
-					appendUnique(signature.changedTokens, prefix + tokenText);
+					appendUnique(signature.changedTokens, seenTokens, prefix + tokenText);
 				}
 			if (!recordedToken)
 			{
 				signature.changedTokenSpans++;
-				appendUnique(signature.changedTokens, prefix + text);
+				appendUnique(signature.changedTokens, seenTokens, prefix + text);
 			}
 		}
 	}
@@ -554,8 +583,11 @@ std::optional<PatchSignature> buildPatchSignatureUnchecked(FunctionFamilyId fami
 	signature.fixedBinaryIdentity =
 	    DiffEngine::instance().persistentIdentity(fixedView).value_or("transient");
 	appendChangedBlockAddresses(signature, *extractedVulnerable, *extractedFixed, *diff);
-	narrowPatchRegionToDistinctiveCalls(
-	    signature, *extractedVulnerable, *extractedFixed, *diff);
+	BlockFeatureCache vulnerableFeatureCache;
+	BlockFeatureCache fixedFeatureCache;
+	narrowPatchRegionToDistinctiveCalls(signature, *extractedVulnerable, *extractedFixed,
+	    *diff, vulnerableFeatureCache, fixedFeatureCache);
+	std::unordered_set<std::string> seenTokens;
 	const std::set<size_t> selectedVulnerable(
 	    signature.vulnerablePatchBlockIndices.begin(),
 	    signature.vulnerablePatchBlockIndices.end());
@@ -595,23 +627,23 @@ std::optional<PatchSignature> buildPatchSignatureUnchecked(FunctionFamilyId fami
 				if (semantic && span.changed)
 				{
 					signature.changedTokenSpans++;
-					appendUnique(signature.changedTokens, "vulnerable: " + span.text);
+					appendUnique(signature.changedTokens, seenTokens, "vulnerable: " + span.text);
 				}
 			for (const auto& span : line.bSpans)
 				if (semantic && span.changed)
 				{
 					signature.changedTokenSpans++;
-					appendUnique(signature.changedTokens, "fixed: " + span.text);
+					appendUnique(signature.changedTokens, seenTokens, "fixed: " + span.text);
 				}
 			if (semantic && line.aSpans.empty() && !line.aText.empty())
 			{
 				signature.changedTokenSpans++;
-				appendUnique(signature.changedTokens, "vulnerable: " + line.aText);
+				appendUnique(signature.changedTokens, seenTokens, "vulnerable: " + line.aText);
 			}
 			if (semantic && line.bSpans.empty() && !line.bText.empty())
 			{
 				signature.changedTokenSpans++;
-				appendUnique(signature.changedTokens, "fixed: " + line.bText);
+				appendUnique(signature.changedTokens, seenTokens, "fixed: " + line.bText);
 			}
 			if (line.op != LineOp::Insert)
 				vulnerableLine++;
@@ -629,14 +661,14 @@ std::optional<PatchSignature> buildPatchSignatureUnchecked(FunctionFamilyId fami
 	    std::back_inserter(selectedOnlyB), [&selectedFixed](size_t index) {
 		    return selectedFixed.count(index) != 0;
 	    });
-	appendWholeBlockChanges(signature, *extractedVulnerable, selectedOnlyA, false);
-	appendWholeBlockChanges(signature, *extractedFixed, selectedOnlyB, true);
+	appendWholeBlockChanges(signature, *extractedVulnerable, selectedOnlyA, false, seenTokens);
+	appendWholeBlockChanges(signature, *extractedFixed, selectedOnlyB, true, seenTokens);
 	if (signature.changedSemanticLines == 0)
 		return fail("The selected anchors have no semantic IL changes");
 	PatchFeatures vulnerableFeatures = collectPatchFeatures(
-	    *extractedVulnerable, signature.vulnerablePatchBlocks);
+	    *extractedVulnerable, signature.vulnerablePatchBlockIndices, vulnerableFeatureCache);
 	PatchFeatures fixedFeatures = collectPatchFeatures(
-	    *extractedFixed, signature.fixedPatchBlocks);
+	    *extractedFixed, signature.fixedPatchBlockIndices, fixedFeatureCache);
 	appendSetDifference(signature.changedCallTargets,
 	    vulnerableFeatures.callTargets, fixedFeatures.callTargets);
 	appendSetDifference(signature.changedConstants,

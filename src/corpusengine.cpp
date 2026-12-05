@@ -150,6 +150,7 @@ CorpusResultRef runCorpus(const CorpusRunRequest& request,
 				cancelled->state = CorpusPairState::Cancelled;
 				cancelled->error = "Corpus analysis cancelled before this pair started";
 				result->pairs[cancelled->edge] = cancelled;
+				completed++;
 				publishToGui(scheduler, [cancelled, completed, total](CorpusScheduler* target) {
 					emit target->pairResultReady(cancelled, completed, total);
 				});

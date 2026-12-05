@@ -2,6 +2,7 @@ use crate::{DiffResult, FunctionInfo, FunctionMatch};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
@@ -44,13 +45,25 @@ fn csv_field(value: &str) -> String {
     format!("\"{}\"", safe.replace('"', "\"\""))
 }
 
-fn html_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+fn html_escape(value: &str) -> Cow<'_, str> {
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -307,7 +320,8 @@ impl DatabaseManager {
                 "low-confidence"
             };
 
-            rows.push_str(&format!(
+            let _ = write!(
+                rows,
                 r#"<tr class="{}">
                     <td>{}</td>
                     <td>0x{:x}</td>
@@ -325,7 +339,7 @@ impl DatabaseManager {
                 match_result.similarity,
                 match_result.confidence,
                 match_result.match_type
-            ));
+            );
         }
 
         rows

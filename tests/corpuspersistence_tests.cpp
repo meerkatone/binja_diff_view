@@ -1,5 +1,6 @@
 #include "corpuspersistence.h"
 
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QFile>
 #include <QtCore/QDir>
 #include <QtCore/QTemporaryDir>
@@ -305,5 +306,39 @@ int main()
 	corrupt.write("corrupt");
 	corrupt.close();
 	check(!loadCorpusManifest(path, &error).has_value());
+
+	// Valid envelope checksums must still reject out-of-range enums and
+	// edges referencing unknown binaries.
+	auto writeSignedManifest = [&temporary](const std::string& name, const nlohmann::json& payload) {
+		std::string filePath = temporary.filePath(QString::fromStdString(name)).toStdString();
+		std::string canonical = payload.dump();
+		QCryptographicHash hasher(QCryptographicHash::Sha256);
+		hasher.addData(QByteArrayView(canonical.data(), static_cast<qsizetype>(canonical.size())));
+		nlohmann::json envelope = {
+		    {"magic", "binja-diff-corpus-manifest-v1"},
+		    {"sha256", hasher.result().toHex().toStdString()},
+		    {"payload", payload}};
+		QFile out(QString::fromStdString(filePath));
+		check(out.open(QIODevice::WriteOnly | QIODevice::Truncate));
+		out.write(QByteArray::fromStdString(envelope.dump()));
+		out.close();
+		return filePath;
+	};
+	nlohmann::json validPayload = {
+	    {"schema_version", 1},
+	    {"binaries", {{{"id", 1}, {"display_name", "a"}}, {{"id", 2}, {"display_name", "b"}}}},
+	    {"mode", 0},
+	    {"binary_order", {1, 2}},
+	    {"edges", {{{"source", 1}, {"target", 2}, {"state", 0}}}}};
+	check(loadCorpusManifest(writeSignedManifest("valid.json", validPayload), &error).has_value());
+	nlohmann::json badMode = validPayload;
+	badMode["mode"] = 99;
+	check(!loadCorpusManifest(writeSignedManifest("bad_mode.json", badMode), &error).has_value());
+	nlohmann::json badState = validPayload;
+	badState["edges"][0]["state"] = 99;
+	check(!loadCorpusManifest(writeSignedManifest("bad_state.json", badState), &error).has_value());
+	nlohmann::json badEdge = validPayload;
+	badEdge["edges"][0]["target"] = 999;
+	check(!loadCorpusManifest(writeSignedManifest("bad_edge.json", badEdge), &error).has_value());
 	return 0;
 }

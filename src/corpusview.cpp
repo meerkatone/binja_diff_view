@@ -533,7 +533,11 @@ class CorpusFamilyModel : public QAbstractTableModel
   public:
 	CorpusFamilyModel(std::vector<CorpusBinary> binaries, QObject* parent = nullptr) :
 	    QAbstractTableModel(parent), m_binaries(std::move(binaries))
-	{}
+	{
+		m_binaryNames.reserve(m_binaries.size());
+		for (const auto& binary : m_binaries)
+			m_binaryNames.push_back(QString::fromStdString(binary.displayName));
+	}
 
 	int rowCount(const QModelIndex& parent = {}) const override
 	{
@@ -551,8 +555,8 @@ class CorpusFamilyModel : public QAbstractTableModel
 			return {};
 		if (section == 0) return "Family";
 		if (section == 1) return "State";
-		if (section >= 2 && static_cast<size_t>(section - 2) < m_binaries.size())
-			return QString::fromStdString(m_binaries[static_cast<size_t>(section - 2)].displayName);
+		if (section >= 2 && static_cast<size_t>(section - 2) < m_binaryNames.size())
+			return m_binaryNames[static_cast<size_t>(section - 2)];
 		int metric = section - static_cast<int>(m_binaries.size()) - 2;
 		switch (metric)
 		{
@@ -632,22 +636,11 @@ class CorpusFamilyModel : public QAbstractTableModel
 			    .arg(family.acceptedLinks.size()).arg(family.rejectedLinks.size());
 		if (metric == 3 || metric == 4)
 		{
-			auto findPresent = [this, &family](bool reverse) -> QString {
-				if (!reverse)
-				{
-					for (const auto& binary : m_binaries)
-						if (family.members.count(binary.id))
-							return QString::fromStdString(binary.displayName);
-				}
-				else
-				{
-					for (auto binary = m_binaries.rbegin(); binary != m_binaries.rend(); ++binary)
-						if (family.members.count(binary->id))
-							return QString::fromStdString(binary->displayName);
-				}
-				return {};
-			};
-			return findPresent(metric == 4);
+			const auto [first, last] = m_firstLastSeen[static_cast<size_t>(index.row())];
+			int binaryIndex = metric == 3 ? first : last;
+			if (binaryIndex >= 0 && static_cast<size_t>(binaryIndex) < m_binaryNames.size())
+				return m_binaryNames[static_cast<size_t>(binaryIndex)];
+			return {};
 		}
 		return {};
 	}
@@ -656,6 +649,23 @@ class CorpusFamilyModel : public QAbstractTableModel
 	{
 		beginResetModel();
 		m_families = std::move(families);
+		m_firstLastSeen.clear();
+		m_firstLastSeen.reserve(m_families.size());
+		for (const auto& family : m_families)
+		{
+			int first = -1;
+			int last = -1;
+			for (size_t i = 0; i < m_binaries.size(); i++)
+			{
+				if (family.members.count(m_binaries[i].id))
+				{
+					if (first < 0)
+						first = static_cast<int>(i);
+					last = static_cast<int>(i);
+				}
+			}
+			m_firstLastSeen.emplace_back(first, last);
+		}
 		endResetModel();
 	}
 
@@ -730,7 +740,9 @@ class CorpusFamilyModel : public QAbstractTableModel
 
   private:
 	std::vector<CorpusBinary> m_binaries;
+	std::vector<QString> m_binaryNames;
 	std::vector<FunctionFamily> m_families;
+	std::vector<std::pair<int, int>> m_firstLastSeen;
 	std::map<std::pair<FunctionFamilyId, CorpusBinaryId>, PatchClassification>
 	    m_patchClassifications;
 };
@@ -2112,17 +2124,27 @@ class CorpusWorkspace : public QWidget
 		// which can take seconds for large BNDBs. Do that work off the GUI thread
 		// and apply only the newest save's identities.
 		std::vector<BinaryViewRef> views;
+		std::vector<BinaryView*> paneViews;
 		for (const auto& pane : m_panes)
+		{
 			views.push_back(pane.data);
+			paneViews.push_back(pane.data.GetPtr());
+		}
 		const size_t saved = *savedIndex;
 		const uint64_t generation = ++m_identityGeneration;
 		using Identities = std::vector<std::optional<std::string>>;
 		auto* watcher = new QFutureWatcher<Identities>(this);
 		connect(watcher, &QFutureWatcher<Identities>::finished, this,
-		    [this, watcher, generation, saved]() {
+		    [this, watcher, generation, saved, paneViews]() {
 			watcher->deleteLater();
 			if (generation != m_identityGeneration)
 				return;
+			// Identities are applied by index; drop them if panes changed meanwhile.
+			if (paneViews.size() != m_panes.size())
+				return;
+			for (size_t index = 0; index < paneViews.size(); index++)
+				if (m_panes[index].data.GetPtr() != paneViews[index])
+					return;
 			Identities identities;
 			try
 			{
@@ -2176,7 +2198,8 @@ class CorpusWorkspace : public QWidget
 			    + m_panes[index].data->GetTypeName());
 			m_binaries[index].dirty = !identities[index].has_value();
 		}
-		if (m_patchSignature)
+		if (m_patchSignature && m_patchSignature->vulnerable.binary < m_binaries.size()
+		    && m_patchSignature->fixed.binary < m_binaries.size())
 		{
 			m_patchSignature->vulnerableBinaryIdentity =
 			    m_binaries[m_patchSignature->vulnerable.binary].persistentIdentity;
@@ -2672,13 +2695,13 @@ class CorpusWorkspace : public QWidget
 			return;
 		}
 		auto result = m_familyWatcher->result();
+		m_familyAppliedGeneration = m_familyWorkerGeneration;
 		if (!result->error.empty())
 		{
 			m_details->setText("Could not rebuild families: "
 			    + QString::fromStdString(result->error));
 			return;
 		}
-		m_familyAppliedGeneration = m_familyWorkerGeneration;
 		auto families = std::move(result->families);
 		// Model resets invalidate QModelIndex values. Remember occurrence identity,
 		// including the selected binary column when it contains an occurrence.

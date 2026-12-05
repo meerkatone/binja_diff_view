@@ -48,13 +48,8 @@ impl SimilarityAnalyzer {
         dot_product / (norm_a.sqrt() * norm_b.sqrt())
     }
 
-    /// Calculate edit distance between two strings.
-    /// Uses indexed char vectors and two rolling rows: O(n*m) time, O(m) space
-    /// (the old version called chars().nth() in the inner loop — O(n*m*max(n,m))).
-    pub fn edit_distance(s1: &str, s2: &str) -> usize {
-        let a: Vec<char> = s1.chars().collect();
-        let b: Vec<char> = s2.chars().collect();
-
+    fn edit_distance_chars(a: &[char], b: &[char]) -> usize {
+        let (a, b) = if a.len() < b.len() { (b, a) } else { (a, b) };
         let mut prev: Vec<usize> = (0..=b.len()).collect();
         let mut curr = vec![0usize; b.len() + 1];
 
@@ -73,32 +68,52 @@ impl SimilarityAnalyzer {
         prev[b.len()]
     }
 
+    /// Calculate edit distance between two strings.
+    /// Uses indexed char vectors and two rolling rows: O(n*m) time, O(min(n,m)) space
+    /// (the old version called chars().nth() in the inner loop — O(n*m*max(n,m))).
+    pub fn edit_distance(s1: &str, s2: &str) -> usize {
+        let a: Vec<char> = s1.chars().collect();
+        let b: Vec<char> = s2.chars().collect();
+        Self::edit_distance_chars(&a, &b)
+    }
+
     /// Calculate normalized edit distance (0.0 to 1.0)
     pub fn normalized_edit_distance(s1: &str, s2: &str) -> f64 {
-        let max_len = s1.chars().count().max(s2.chars().count());
+        let a: Vec<char> = s1.chars().collect();
+        let b: Vec<char> = s2.chars().collect();
+        let max_len = a.len().max(b.len());
         if max_len == 0 {
             return 1.0;
         }
 
-        let edit_dist = Self::edit_distance(s1, s2);
+        let edit_dist = Self::edit_distance_chars(&a, &b);
         1.0 - (edit_dist as f64 / max_len as f64)
     }
 
     /// Calculate mnemonic similarity between two basic blocks
     pub fn basic_block_mnemonic_similarity(bb_a: &BasicBlockInfo, bb_b: &BasicBlockInfo) -> f64 {
-        let mnemonics_a: FxHashSet<String> = bb_a
+        let mnemonics_a: FxHashSet<&str> = bb_a
             .instructions
             .iter()
-            .map(|instr| instr.mnemonic.clone())
+            .map(|instr| instr.mnemonic.as_str())
             .collect();
 
-        let mnemonics_b: FxHashSet<String> = bb_b
+        let mnemonics_b: FxHashSet<&str> = bb_b
             .instructions
             .iter()
-            .map(|instr| instr.mnemonic.clone())
+            .map(|instr| instr.mnemonic.as_str())
             .collect();
 
-        Self::jaccard_similarity(&mnemonics_a, &mnemonics_b)
+        if mnemonics_a.is_empty() && mnemonics_b.is_empty() {
+            return 1.0;
+        }
+        let intersection = mnemonics_a.intersection(&mnemonics_b).count();
+        let union = mnemonics_a.len() + mnemonics_b.len() - intersection;
+        if union == 0 {
+            0.0
+        } else {
+            intersection as f64 / union as f64
+        }
     }
 
     /// Calculate instruction sequence similarity

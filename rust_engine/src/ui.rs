@@ -1,5 +1,6 @@
 use crate::{DiffResult, FunctionMatch, MatchType};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 pub struct DiffUI;
 
@@ -139,7 +140,7 @@ fn generate_report_with_colors(diff_result: &DiffResult, c: &ReportColors) -> St
     ));
     report.push_str(&format!("{}{}{}\n", c.separator, "-".repeat(60), c.reset));
 
-    let mut sorted_matches = diff_result.matched_functions.clone();
+    let mut sorted_matches: Vec<&FunctionMatch> = diff_result.matched_functions.iter().collect();
     sorted_matches.sort_by(|a, b| {
         b.confidence
             .total_cmp(&a.confidence)
@@ -165,38 +166,44 @@ fn generate_report_with_colors(diff_result: &DiffResult, c: &ReportColors) -> St
             MatchType::Manual => c.match_manual,
         };
 
-        report.push_str(&format!(
-            "{}{}. {}{} <-> {}{}\n",
+        let _ = writeln!(
+            report,
+            "{}{}. {}{} <-> {}{}",
             c.bold,
             i + 1,
             c.good,
             m.function_a.name,
             m.function_b.name,
             c.reset
-        ));
-        report.push_str(&format!(
-            "   Addresses: {}0x{:x}{} <-> {}0x{:x}{}\n",
+        );
+        let _ = writeln!(
+            report,
+            "   Addresses: {}0x{:x}{} <-> {}0x{:x}{}",
             c.info, m.function_a.address, c.reset, c.info, m.function_b.address, c.reset
-        ));
-        report.push_str(&format!(
-            "   Similarity: {}{:.4}{} | Confidence: {}{:.4}{} | Type: {}{:?}{}\n",
+        );
+        let _ = writeln!(
+            report,
+            "   Similarity: {}{:.4}{} | Confidence: {}{:.4}{} | Type: {}{:?}{}",
             cc, m.similarity, c.reset, cc, m.confidence, c.reset, mc, m.match_type, c.reset
-        ));
-        report.push_str(&format!(
-            "   Size: {} bytes <-> {} bytes\n",
+        );
+        let _ = writeln!(
+            report,
+            "   Size: {} bytes <-> {} bytes",
             m.function_a.size, m.function_b.size
-        ));
-        report.push_str(&format!(
-            "   Basic Blocks: {} <-> {}\n",
+        );
+        let _ = writeln!(
+            report,
+            "   Basic Blocks: {} <-> {}",
             m.function_a.basic_blocks.len(),
             m.function_b.basic_blocks.len()
-        ));
+        );
         // Result functions are slimmed: their instruction lists are empty
         // and the count lives in `instruction_count`.
-        report.push_str(&format!(
-            "   Instructions: {} <-> {}\n\n",
+        let _ = writeln!(
+            report,
+            "   Instructions: {} <-> {}\n",
             m.function_a.instruction_count, m.function_b.instruction_count
-        ));
+        );
     }
 
     // Unmatched functions

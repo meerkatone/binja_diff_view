@@ -1300,8 +1300,11 @@ static json matchFunctionToJson(BinaryView* bv, const ViewAddressLayout& layout,
 	uint64_t complexity = (edgeCount + 2 > blockCount) ? (edgeCount + 2 - blockCount) : 1;
 	auto sym = func->GetSymbol();
 	std::string funcName = functionMatchName(bv, sym);
-	return {{"name", funcName}, {"address", func->GetStart()},
-	    {"size", byteCount ? byteCount : func->GetHighestAddress() - func->GetStart() + 1},
+	const uint64_t start = func->GetStart();
+	const uint64_t highest = func->GetHighestAddress();
+	const uint64_t fallbackSize = highest >= start ? (highest - start + 1) : 0;
+	return {{"name", funcName}, {"address", start},
+	    {"size", byteCount ? byteCount : fallbackSize},
 	    {"basic_blocks", std::move(blocks)},
 	    {"cyclomatic_complexity", complexity}, {"call_graph_hash", ""}, {"cfg_hash", ""},
 	    {"instruction_count", instrCount}, {"call_count", callees.size()},
@@ -1378,6 +1381,7 @@ static std::optional<std::vector<json>> extractFunctionsInParallel(BinaryView* b
 	}
 	{
 		std::unique_lock<std::mutex> lock(waitMutex);
+		size_t lastReported = std::numeric_limits<size_t>::max();
 		while (done < functions.size() && !cancelled)
 		{
 			if (task && task->IsCancelled())
@@ -1385,9 +1389,13 @@ static std::optional<std::vector<json>> extractFunctionsInParallel(BinaryView* b
 				cancelled = true;
 				break;
 			}
-			if (task)
+			const size_t currentDone = done.load();
+			if (task && currentDone != lastReported)
+			{
+				lastReported = currentDone;
 				task->SetProgressText("Binja Diff: extracting binary " + std::string(side) + " ("
-				    + std::to_string(done.load()) + "/" + std::to_string(functions.size()) + ")");
+				    + std::to_string(currentDone) + "/" + std::to_string(functions.size()) + ")");
+			}
 			waitCv.wait_for(lock, std::chrono::milliseconds(100),
 			    [&]() { return done.load() >= functions.size() || cancelled.load(); });
 		}
@@ -1844,35 +1852,39 @@ DiffEngine::BinaryExtractionRef DiffEngine::loadPersistentBinaryExtraction(
 	}
 }
 
-void DiffEngine::storePersistentBinaryExtraction(BinaryViewRef view,
+bool DiffEngine::storePersistentBinaryExtraction(BinaryViewRef view,
     const std::string& extraction, const PersistenceCheck& stillCurrent) const
 {
 	const uint64_t budget = diskCacheBudgetBytes();
-	if (!budget || extraction.size() > budget) return;
+	if (!budget || extraction.size() > budget) return false;
 	auto identity = persistentViewIdentity(view);
 	auto path = identity ? extractionCachePathForIdentity(*identity) : std::nullopt;
 	if (!identity || !path)
-		return;
+		return false;
 	QFileInfo info(QString::fromStdString(*path));
 	if (!QDir().mkpath(info.absolutePath()))
-		return;
+		return false;
 	QSaveFile file(info.absoluteFilePath());
 	if (!file.open(QIODevice::WriteOnly))
-		return;
+		return false;
 	switch (writeExtractionCache(file, *identity, extraction, budget))
 	{
 	case ExtractionCacheWrite::TooLarge:
 		file.cancelWriting();
-		break;
+		return false;
 	case ExtractionCacheWrite::Failed:
 		file.cancelWriting();
 		LogWarn("binja_diff_view: could not persist function extraction to %s", path->c_str());
-		break;
+		return false;
 	case ExtractionCacheWrite::Written:
 		if (commitIfCurrent(file, stillCurrent))
+		{
 			trimDiskCacheForArtifact(info.absoluteFilePath());
-		break;
+			return true;
+		}
+		return false;
 	}
+	return false;
 }
 
 DiffEngine::BinaryExtractionRef DiffEngine::extractBinaryForMatchCached(
@@ -2000,17 +2012,17 @@ std::optional<FunctionMatchMaps> DiffEngine::loadPersistentFunctionMatches(
 	}
 }
 
-void DiffEngine::storePersistentFunctionMatches(BinaryViewRef a, BinaryViewRef b,
+bool DiffEngine::storePersistentFunctionMatches(BinaryViewRef a, BinaryViewRef b,
 	const FunctionMatchMaps& maps, const PersistenceCheck& stillCurrent) const
 {
 	if (!maps.valid || !diskCacheBudgetBytes())
-		return;
+		return false;
 	auto identityA = persistentViewIdentity(a);
 	auto identityB = persistentViewIdentity(b);
 	auto path = identityA && identityB
 	    ? matchCachePathForIdentities(*identityA, *identityB) : std::nullopt;
 	if (!identityA || !identityB || !path)
-		return;
+		return false;
 	json root = {{"schema", CurrentMatchSchemaVersion},
 	    {"identity_a", *identityA}, {"identity_b", *identityB},
 	    {"security_baseline_identity", *identityA},
@@ -2018,23 +2030,28 @@ void DiffEngine::storePersistentFunctionMatches(BinaryViewRef a, BinaryViewRef b
 	    {"result", functionMatchMapsToJson(maps)}};
 	QFileInfo info(QString::fromStdString(*path));
 	if (!QDir().mkpath(info.absolutePath()))
-		return;
+		return false;
 	QSaveFile file(info.absoluteFilePath());
 	if (!file.open(QIODevice::WriteOnly))
-		return;
+		return false;
 	QByteArray contents = QByteArray::fromStdString(dumpBinaryDerivedJson(root));
 	if (static_cast<uint64_t>(contents.size()) > diskCacheBudgetBytes())
 	{
 		file.cancelWriting();
-		return;
+		return false;
 	}
 	if (file.write(contents) != contents.size())
 	{
 		file.cancelWriting();
 		LogWarn("binja_diff_view: could not persist function matches to %s", path->c_str());
+		return false;
 	}
-	else if (commitIfCurrent(file, stillCurrent))
+	if (commitIfCurrent(file, stillCurrent))
+	{
 		trimDiskCacheForArtifact(info.absoluteFilePath());
+		return true;
+	}
+	return false;
 }
 
 bool DiffEngine::commitIfCurrent(QSaveFile& file, const PersistenceCheck& stillCurrent) const
@@ -2065,11 +2082,11 @@ FunctionMatchMapsRef DiffEngine::cachedFunctionMatchesRef(
 	if (!a || !b)
 		return {};
 	const MatchKey key = {viewKey(a), viewKey(b)};
-	uint64_t epochA = 0, epochB = 0, cacheRevision = 0;
+	uint64_t epochA = 0, epochB = 0, pairGeneration = 0;
 	{
 		std::lock_guard<std::mutex> lock(m_matchMutex);
 		if (auto cached = m_matchCache.get(key)) return cached;
-		cacheRevision = m_matchCache.revision();
+		pairGeneration = pairInvalidation(key);
 		auto epochItA = m_viewEpoch.find(key.first);
 		auto epochItB = m_viewEpoch.find(key.second);
 		epochA = epochItA == m_viewEpoch.end() ? 0 : epochItA->second;
@@ -2086,7 +2103,7 @@ FunctionMatchMapsRef DiffEngine::cachedFunctionMatchesRef(
 		auto epochItB = m_viewEpoch.find(key.second);
 		uint64_t currentA = epochItA == m_viewEpoch.end() ? 0 : epochItA->second;
 		uint64_t currentB = epochItB == m_viewEpoch.end() ? 0 : epochItB->second;
-		if (currentA != epochA || currentB != epochB || m_matchCache.revision() != cacheRevision)
+		if (currentA != epochA || currentB != epochB || pairInvalidation(key) != pairGeneration)
 			return {};
 		if (auto current = m_matchCache.get(key)) return current;
 		m_matchCache.put(key, snapshot, bytes);
@@ -2157,6 +2174,7 @@ FunctionMatchMapsRef DiffEngine::replaceFunctionMatchesIfCurrentRef(BinaryViewRe
 	m_matchCache.erase(key);
 	m_matchCache.put(key, snapshot, bytes);
 	m_matchCache.erase(reverse);
+	m_pairInvalidation[reverse]++;
 	return snapshot;
 }
 
@@ -2174,13 +2192,12 @@ bool DiffEngine::persistCachedFunctionMatches(BinaryViewRef a, BinaryViewRef b) 
 		epochB = viewEpoch(key.second);
 		pairGeneration = pairInvalidation(key);
 	}
-	if (!maps || !maps->valid || !persistentCachePath(a, b))
+	if (!maps || !maps->valid)
 		return false;
-	storePersistentFunctionMatches(a, b, *maps, [this, key, epochA, epochB, pairGeneration]() {
+	return storePersistentFunctionMatches(a, b, *maps, [this, key, epochA, epochB, pairGeneration]() {
 		return viewEpoch(key.first) == epochA && viewEpoch(key.second) == epochB
 		    && pairInvalidation(key) == pairGeneration;
 	});
-	return true;
 }
 
 bool DiffEngine::persistCachedBinaryExtraction(BinaryViewRef view) const
@@ -2196,11 +2213,10 @@ bool DiffEngine::persistCachedBinaryExtraction(BinaryViewRef view) const
 			extraction = *cached;
 		epoch = viewEpoch(key);
 	}
-	if (!extraction || !persistentExtractionCachePath(view))
+	if (!extraction)
 		return false;
-	storePersistentBinaryExtraction(
+	return storePersistentBinaryExtraction(
 	    view, extraction->json, [this, key, epoch]() { return viewEpoch(key) == epoch; });
-	return true;
 }
 
 void DiffEngine::invalidateMatches(BinaryViewRef view)
@@ -2364,16 +2380,14 @@ FunctionMatchMapsRef DiffEngine::matchFunctionsRef(
 		return std::make_shared<const FunctionMatchMaps>(std::move(failure));
 	}
 	if (auto cached = cachedFunctionMatchesRef(a, b)) return cached;
-	uint64_t epochA = 0, epochB = 0, cacheRevision = 0, pairGeneration = 0;
+	uint64_t epochA = 0, epochB = 0, pairGeneration = 0;
 	bool published = false;
 	{
 		std::lock_guard<std::mutex> lock(m_matchMutex);
 		if (auto cached = m_matchCache.get(key)) return cached;
-		cacheRevision = m_matchCache.revision();
 		epochA = m_viewEpoch[key.first];
 		epochB = m_viewEpoch[key.second];
 		pairGeneration = pairInvalidation(key);
-
 	}
 
 	QElapsedTimer phaseTimer;
@@ -2541,7 +2555,7 @@ FunctionMatchMapsRef DiffEngine::matchFunctionsRef(
 		// Do not publish a snapshot produced while analysis was changing. The
 		// caller should retry once analysis has settled.
 		if (maps.valid && m_viewEpoch[key.first] == epochA && m_viewEpoch[key.second] == epochB
-		    && m_matchCache.revision() == cacheRevision)
+		    && pairInvalidation(key) == pairGeneration)
 		{
 			snapshot = m_matchCache.get(key);
 			if (!snapshot)
@@ -2816,30 +2830,42 @@ std::optional<double> DiffEngine::ilSimilarity(const ExtractedFunction& a, const
 		return std::nullopt;
 
 	// Concatenate every block's lines in display order into one token stream per
-	// function, matching how the rust_diff text view scores a whole function.
-	auto concatLines = [](const ExtractedFunction& f) {
-		json lines = json::array();
+	// function without parsing and re-serializing each block's linesJson.
+	auto appendConcatLines = [](std::string& out, const ExtractedFunction& f) {
+		out.push_back('[');
+		bool first = true;
 		for (const auto& block : f.blocks)
 		{
-			json blockLines = json::parse(block.linesJson, nullptr, false);
-			if (blockLines.is_array())
-			{
-				for (auto& line : blockLines)
-					lines.push_back(std::move(line));
-			}
+			if (block.linesJson.size() <= 2 || block.linesJson.front() != '['
+			    || block.linesJson.back() != ']')
+				continue;
+			if (!first)
+				out.push_back(',');
+			out.append(block.linesJson, 1, block.linesJson.size() - 2);
+			first = false;
 		}
-		return lines;
+		out.push_back(']');
 	};
 
 	std::set<std::string> symbols, codeAddrs;
 	collectFunctionReferencedKeys(a, symbols, codeAddrs);
-	json request = {
-	    {"a", {{"level", "IL"}, {"lines", concatLines(a)}}},
-	    {"b", {{"level", "IL"}, {"lines", concatLines(b)}}},
-	    {"rename_map", filteredStringMapJson(maps.renameMap, symbols)},
-	    {"addr_map", filteredStringMapJson(maps.addrMap, codeAddrs)},
-	};
-	std::string response = call(m_ilDiff, dumpBinaryDerivedJson(request));
+	size_t reserveBytes = 256;
+	for (const auto& block : a.blocks)
+		reserveBytes += block.linesJson.size();
+	for (const auto& block : b.blocks)
+		reserveBytes += block.linesJson.size();
+	std::string request;
+	request.reserve(reserveBytes);
+	request += "{\"a\":{\"level\":\"IL\",\"lines\":";
+	appendConcatLines(request, a);
+	request += "},\"b\":{\"level\":\"IL\",\"lines\":";
+	appendConcatLines(request, b);
+	request += "},\"rename_map\":";
+	request += dumpBinaryDerivedJson(filteredStringMapJson(maps.renameMap, symbols));
+	request += ",\"addr_map\":";
+	request += dumpBinaryDerivedJson(filteredStringMapJson(maps.addrMap, codeAddrs));
+	request.push_back('}');
+	std::string response = call(m_ilDiff, request);
 	if (response.empty())
 		return std::nullopt;
 	try
