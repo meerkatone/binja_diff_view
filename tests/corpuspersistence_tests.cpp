@@ -298,6 +298,26 @@ int main()
 	nameOnly.fixed = {2, 0x7000, "RSAKeyPair", 10};
 	auto unknown = assessSecurityRelevance(nameOnly);
 	check(unknown.state == SecurityRelevanceState::Unknown);
+
+	// Pointer dereference `->`, bit shifts `<<`/`>>`, and substring overlaps
+	// (`pthread`, `copyright`, `profile`) must not trigger guard or capability.
+	PatchSignature pointerAndShiftOnly;
+	pointerAndShiftOnly.vulnerable = {1, 0x6100, "worker", 10};
+	pointerAndShiftOnly.fixed = {2, 0x7100, "worker", 12};
+	pointerAndShiftOnly.changedLines = {{"insert", "",
+	    "ctx->flags = (ctx->flags << 2) | (val >> 1); pthread_mutex_lock(&m); load_profile();",
+	    std::nullopt, std::nullopt}};
+	auto nonSecurity = assessSecurityRelevance(pointerAndShiftOnly);
+	check(nonSecurity.state == SecurityRelevanceState::Unknown);
+
+	// String-only changes supply context and must not elevate a patch to Strong.
+	PatchSignature stringOnly;
+	stringOnly.vulnerable = {1, 0x6200, "worker", 10};
+	stringOnly.fixed = {2, 0x7200, "worker", 10};
+	stringOnly.changedStringReferences = {
+	    "added: remote user requested root file write helper; authentication state error"};
+	auto stringOnlyState = assessSecurityRelevance(stringOnly);
+	check(stringOnlyState.state != SecurityRelevanceState::Strong);
 	check(csvContents.contains("matches_by_method:Exact"));
 	check(csvContents.contains("Structural"));
 

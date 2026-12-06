@@ -118,7 +118,40 @@ const CAPABILITY: &[&str] = &[
     "pread",
 ];
 const MEMORY: &[&str] = &[
-    "memcpy", "memmove", "strcpy", "buffer", "alloc", "overflow", "bounds", "bcopy",
+    "memcpy",
+    "memmove",
+    "strcpy",
+    "strncpy",
+    "strlcpy",
+    "strcat",
+    "strncat",
+    "sprintf",
+    "snprintf",
+    "vsnprintf",
+    "memset",
+    "buffer",
+    "alloc",
+    "alloca",
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "dealloc",
+    "release",
+    "overflow",
+    "bounds",
+    "bcopy",
+    "copyin",
+    "copyout",
+    "copy_from_user",
+    "copy_to_user",
+    "rtlcopymemory",
+    "exallocatepool",
+    "exfreepool",
+    "heapalloc",
+    "heapfree",
+    "kmalloc",
+    "kfree",
 ];
 const NUMERIC: &[&str] = &[
     "length", "size", "count", "offset", "negative", "overflow", "range", "maximum", "minimum",
@@ -147,23 +180,71 @@ const MAINTENANCE: &[&str] = &[
 ];
 
 /// Short terms that also occur inside unrelated words: `read` in `pthread`,
-/// `uid` in `cpuid`, `rsa` in `traversal`, `file` in `profile`. They count only
-/// at the start of a word; common compound spellings such as `getuid` and
-/// `chroot` are listed explicitly in the vocabulary instead.
+/// `uid` in `cpuid`, `rsa` in `traversal`, `file` in `profile`, `free` in
+/// `freeze`, `copy` in `copyright`, `auth` in `author`, `state` in `statement`.
+/// They count only at the start of a word (and exclude known non-security
+/// extensions); common compound spellings such as `getuid` and `chroot` are
+/// listed explicitly in the vocabulary instead.
 const WORD_START_TERMS: &[&str] = &[
     "read", "uid", "gid", "rsa", "srp", "vnc", "tls", "root", "user", "file", "copy", "step",
+    "auth", "free", "state",
 ];
 
-fn contains_term(text: &str, term: &str) -> bool {
-    if !WORD_START_TERMS.contains(&term) {
-        return text.contains(term);
+fn excluded_false_extension(rest: &str, term: &str) -> bool {
+    match term {
+        "copy" => rest.starts_with("copyright"),
+        "auth" => rest.starts_with("author"),
+        "read" => rest.starts_with("ready"),
+        "free" => rest.starts_with("freez") || rest.starts_with("freed"),
+        "state" => rest.starts_with("statement"),
+        _ => false,
     }
-    text.match_indices(term)
-        .any(|(index, _)| index == 0 || !text.as_bytes()[index - 1].is_ascii_alphabetic())
+}
+
+fn is_word_start(raw: &str, index: usize) -> bool {
+    if index == 0 {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let prev = bytes[index - 1];
+    if !prev.is_ascii_alphabetic() {
+        return true;
+    }
+    // Preserve CamelCase word boundaries (e.g. `SaveAdvertisedAuthTypes`,
+    // `SendRSAResponse`, `CreateFileW`, `ExFreePool`) that lowercasing erases.
+    bytes
+        .get(index)
+        .is_some_and(|&curr| curr.is_ascii_uppercase() && prev.is_ascii_lowercase())
+}
+
+fn contains_term_with_raw(lower: &str, raw: &str, term: &str) -> bool {
+    if !WORD_START_TERMS.contains(&term) {
+        return lower.contains(term);
+    }
+    let same_len = lower.len() == raw.len();
+    lower.match_indices(term).any(|(index, _)| {
+        let word_start = if same_len {
+            is_word_start(raw, index)
+        } else {
+            index == 0 || !lower.as_bytes()[index - 1].is_ascii_alphabetic()
+        };
+        word_start && !excluded_false_extension(&lower[index..], term)
+    })
+}
+
+fn contains_any_with_raw(lower: &str, raw: &str, terms: &[&str]) -> bool {
+    terms
+        .iter()
+        .any(|term| contains_term_with_raw(lower, raw, term))
 }
 
 fn contains_any(text: &str, terms: &[&str]) -> bool {
-    terms.iter().any(|term| contains_term(text, term))
+    let lower: Cow<'_, str> = if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
+    };
+    contains_any_with_raw(&lower, text, terms)
 }
 
 fn is_generated_wpp_trace_identifier(value: &str) -> bool {
@@ -272,7 +353,8 @@ fn context_strings(function: &FunctionInfo) -> FxHashMap<String, String> {
         }))
         .map(|s| {
             let key = context_key(s).to_ascii_lowercase();
-            (key, s.to_ascii_lowercase())
+            // Keep original casing in the value so CamelCase boundaries survive.
+            (key, s.to_string())
         })
         .collect()
 }
@@ -289,7 +371,7 @@ fn instruction_key(function: &FunctionInfo) -> Vec<String> {
         .collect()
 }
 
-fn multiset_added(before: &[String], after: &[String]) -> Vec<String> {
+fn multiset_added<'a>(before: &[String], after: &'a [String]) -> Vec<&'a str> {
     let mut remaining: FxHashMap<&str, usize> = FxHashMap::default();
     for item in before {
         *remaining.entry(item.as_str()).or_default() += 1;
@@ -300,7 +382,7 @@ fn multiset_added(before: &[String], after: &[String]) -> Vec<String> {
         if *count > 0 {
             *count -= 1;
         } else {
-            added.push(item.clone());
+            added.push(item.as_str());
         }
     }
     added
@@ -315,14 +397,14 @@ fn join_fact(slot: &mut u8, level: u8) -> bool {
     }
 }
 
-fn observe(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &str, level: u8) {
-    let text: Cow<'_, str> = if text.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(text.to_ascii_lowercase())
+fn observe(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, raw_text: &str, level: u8) {
+    let text: Cow<'_, str> = if raw_text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(raw_text.to_ascii_lowercase())
     } else {
-        Cow::Borrowed(text)
+        Cow::Borrowed(raw_text)
     };
     let mut hit = |slot: &mut u8, terms: &[&str], label: &str| {
-        if contains_any(&text, terms) {
+        if contains_any_with_raw(&text, raw_text, terms) {
             join_fact(slot, level);
             evidence.insert(label.to_string());
         }
@@ -362,15 +444,159 @@ fn observe(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &st
     }
 }
 
+fn is_x86_setcc(mnemonic: &str) -> bool {
+    matches!(
+        mnemonic,
+        "seta"
+            | "setae"
+            | "setb"
+            | "setbe"
+            | "setc"
+            | "sete"
+            | "setg"
+            | "setge"
+            | "setl"
+            | "setle"
+            | "setna"
+            | "setnae"
+            | "setnb"
+            | "setnbe"
+            | "setnc"
+            | "setne"
+            | "setng"
+            | "setnge"
+            | "setnl"
+            | "setnle"
+            | "setno"
+            | "setnp"
+            | "setns"
+            | "setnz"
+            | "seto"
+            | "setp"
+            | "setpe"
+            | "setpo"
+            | "sets"
+            | "setz"
+    )
+}
+
+fn is_arm_cond_branch(mnemonic: &str) -> bool {
+    mnemonic.starts_with("b.")
+        || matches!(
+            mnemonic,
+            "beq"
+                | "bne"
+                | "bcs"
+                | "bhs"
+                | "bcc"
+                | "blo"
+                | "bmi"
+                | "bpl"
+                | "bvs"
+                | "bvc"
+                | "bhi"
+                | "bls"
+                | "bge"
+                | "blt"
+                | "bgt"
+                | "ble"
+                | "beqz"
+                | "bnez"
+                | "blez"
+                | "bgtz"
+                | "bltz"
+                | "bgez"
+                | "bltu"
+                | "bgeu"
+        )
+}
+
 fn is_guard_instruction(text: &str) -> bool {
     let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
-    mnemonic == "cmp"
-        || mnemonic == "test"
-        || matches!(mnemonic, "cbz" | "cbnz" | "tbz" | "tbnz")
-        || mnemonic.starts_with("b.")
+    matches!(
+        mnemonic,
+        "cmp"
+            | "cmpb"
+            | "cmpw"
+            | "cmpl"
+            | "cmpq"
+            | "cmn"
+            | "ccmp"
+            | "ccmn"
+            | "fcmp"
+            | "fcmpe"
+            | "fccmp"
+            | "fccmpe"
+            | "test"
+            | "testb"
+            | "testw"
+            | "testl"
+            | "testq"
+            | "tst"
+            | "teq"
+            | "bt"
+            | "bts"
+            | "btr"
+            | "btc"
+            | "ucomiss"
+            | "ucomisd"
+            | "comiss"
+            | "comisd"
+            | "cbz"
+            | "cbnz"
+            | "tbz"
+            | "tbnz"
+            | "csel"
+            | "csinc"
+            | "csinv"
+            | "csneg"
+            | "cset"
+            | "csetm"
+            | "cinc"
+            | "cinv"
+            | "cneg"
+    ) || mnemonic.starts_with("cmov")
+        || is_x86_setcc(mnemonic)
+        || is_arm_cond_branch(mnemonic)
         || (mnemonic.starts_with('j')
             && !is_call_mnemonic(mnemonic)
             && !matches!(mnemonic, "j" | "jmp" | "jmpq" | "jmpl" | "jr"))
+}
+
+fn is_overflow_branch_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(mnemonic, "jo" | "jno" | "b.vs" | "b.vc" | "bvs" | "bvc" | "into")
+}
+
+fn is_unsigned_bounds_branch(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(
+        mnemonic,
+        "ja" | "jae"
+            | "jb"
+            | "jbe"
+            | "jna"
+            | "jnae"
+            | "jnb"
+            | "jnbe"
+            | "b.hi"
+            | "b.hs"
+            | "b.lo"
+            | "b.ls"
+            | "bhi"
+            | "bhs"
+            | "blo"
+            | "bls"
+            | "bltu"
+            | "bgeu"
+    )
+}
+
+fn has_memory_call_sink(instructions: &[String]) -> bool {
+    instructions.iter().any(|instruction| {
+        let mnemonic = instruction.split('\u{1f}').next().unwrap_or_default();
+        is_call_mnemonic(mnemonic) && contains_any(instruction, MEMORY)
+    })
 }
 
 fn observe_instruction(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &str) {
@@ -378,6 +604,10 @@ fn observe_instruction(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String
     if is_guard_instruction(text) {
         join_fact(&mut facts.guard, 2);
         evidence.insert("validation/control-flow instruction".into());
+    }
+    if is_overflow_branch_instruction(text) {
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("integer overflow check instruction".into());
     }
 }
 
@@ -406,19 +636,36 @@ fn direct_node(
 
     let mut facts = SecurityFacts::default();
     let mut evidence = BTreeSet::new();
+    // Lattice join is idempotent; deduplicating delta instructions avoids
+    // repeating vocabulary scans on large changed functions.
+    let mut seen_delta: FxHashSet<&str> = FxHashSet::default();
     for (direction, instructions) in [
         ("added", &added_instructions),
         ("removed", &removed_instructions),
     ] {
+        seen_delta.clear();
         let mut labels = BTreeSet::new();
-        for instruction in instructions {
-            observe_instruction(&mut facts, &mut labels, instruction);
+        for &instruction in instructions {
+            if seen_delta.insert(instruction) {
+                observe_instruction(&mut facts, &mut labels, instruction);
+            }
         }
         evidence.extend(
             labels
                 .into_iter()
                 .map(|label| format!("{direction}: {label}")),
         );
+    }
+    let existing_memory_sink =
+        has_memory_call_sink(&after_instructions) || has_memory_call_sink(&before_instructions);
+    // An added unsigned bounds branch in a function with an existing memory
+    // sink is direct bounds-checking evidence even in stripped assembly.
+    let added_bounds_branch = added_instructions
+        .iter()
+        .any(|instruction| is_unsigned_bounds_branch(instruction));
+    if added_bounds_branch && existing_memory_sink {
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("added unsigned bounds check in a function with a memory operation".into());
     }
     let direct_facts = facts.clone();
     // A bounds check added in front of an unchanged copy is the usual memory-
@@ -427,10 +674,7 @@ fn direct_node(
     if added_instructions
         .iter()
         .any(|instruction| is_guard_instruction(instruction))
-        && after_instructions.iter().any(|instruction| {
-            let mnemonic = instruction.split('\u{1f}').next().unwrap_or_default();
-            is_call_mnemonic(mnemonic) && contains_any(instruction, MEMORY)
-        })
+        && existing_memory_sink
     {
         join_fact(&mut facts.memory, 1);
         evidence.insert("added guard in a function with an existing memory operation".into());
@@ -459,7 +703,13 @@ fn direct_node(
         );
     }
     // A meaningful name provides context, but can never be direct evidence.
+    // Observe baseline name too when the patched side is stripped/generated.
     observe(&mut facts, &mut evidence, &after.name, 1);
+    if let Some(before) = before {
+        if before.name != after.name {
+            observe(&mut facts, &mut evidence, &before.name, 1);
+        }
+    }
     let mut counter = BTreeSet::new();
     if facts.maintenance == 2 {
         counter.insert("delta also resembles logging/maintenance work".into());
@@ -530,9 +780,10 @@ fn score(
         && present(facts.capability)
         && present(facts.external_input);
     let memory_boundary = present(facts.memory)
-        && present(facts.numeric)
         && present(facts.guard)
-        && present(facts.external_input);
+        && ((present(facts.numeric) && present(facts.external_input))
+            || (direct.memory == 2 && direct.guard == 2)
+            || (direct.numeric == 2 && direct.guard == 2));
     let direct_auth_state =
         direct.authentication == 2 || direct.protocol_state == 2 || direct.error_semantics == 2;
     let direct_authority =
@@ -541,34 +792,35 @@ fn score(
     let strong_auth_state = auth_state && direct_auth_state;
     let strong_authority = authority_capability && direct_authority;
     let strong_memory = memory_boundary && direct_memory;
-    let mut value: f64 = if strong_auth_state {
+
+    // Linear base score is strictly monotone in all non-maintenance dimensions.
+    let dimensions = [
+        facts.authentication,
+        facts.protocol_state,
+        facts.error_semantics,
+        facts.external_input,
+        facts.identity_authority,
+        facts.capability,
+        facts.memory,
+        facts.numeric,
+        facts.guard,
+        facts.cryptography,
+    ];
+    let direct_count = dimensions.iter().filter(|value| **value == 2).count() as f64;
+    let context_count = dimensions.iter().filter(|value| **value == 1).count() as f64;
+    let linear = (direct_count * 0.13 + context_count * 0.055).min(0.79);
+
+    let value: f64 = if strong_auth_state {
         0.92
     } else if strong_authority {
         0.90
     } else if strong_memory {
         0.87
     } else if allow_propagated_pattern && (auth_state || authority_capability || memory_boundary) {
-        0.58
+        linear.max(0.58)
     } else {
-        0.0
+        linear
     };
-    if value == 0.0 {
-        let dimensions = [
-            facts.authentication,
-            facts.protocol_state,
-            facts.error_semantics,
-            facts.external_input,
-            facts.identity_authority,
-            facts.capability,
-            facts.memory,
-            facts.numeric,
-            facts.guard,
-            facts.cryptography,
-        ];
-        let direct = dimensions.iter().filter(|value| **value == 2).count() as f64;
-        let context = dimensions.iter().filter(|value| **value == 1).count() as f64;
-        value = (direct * 0.13 + context * 0.055).min(0.79);
-    }
     let positive = value >= 0.30;
     let conflicting = positive && facts.maintenance == 2;
     let state = if conflicting {
@@ -645,13 +897,14 @@ pub fn assess_diff(
         .enumerate()
         .map(|(index, node)| (node.address, index))
         .collect();
-    for node in &mut nodes {
+    for (self_idx, node) in nodes.iter_mut().enumerate() {
         if let Some(function) = by_b.get(&node.address) {
             let mut neighbors: Vec<_> = function
                 .callees
                 .iter()
                 .chain(function.callers.iter())
                 .filter_map(|address| node_by_address.get(address).copied())
+                .filter(|&neighbor| neighbor != self_idx)
                 .collect();
             neighbors.sort_unstable();
             neighbors.dedup();
@@ -1153,5 +1406,111 @@ mod tests {
                 "{mnemonic} should be classified as a guard instruction"
             );
         }
+    }
+
+    #[test]
+    fn arm64_and_x86_branchless_and_overflow_guards_are_recognized() {
+        for mnemonic in ["cmn", "tst", "ccmp", "csel", "cset", "cmovae", "setne", "jo", "b.vs"] {
+            let mut facts = SecurityFacts::default();
+            observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
+            assert_eq!(facts.guard, 2, "{mnemonic} should set guard=2");
+        }
+        for mnemonic in ["jo", "jno", "b.vs", "b.vc"] {
+            let mut facts = SecurityFacts::default();
+            observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
+            assert_eq!(facts.numeric, 2, "{mnemonic} should set numeric=2");
+        }
+    }
+
+    #[test]
+    fn bounds_check_on_existing_memcpy_is_strong_without_strings() {
+        let mut before = function(1, "sub_1000", &[("bl", "___memcpy_chk"), ("ret", "")], &[]);
+        before.instructions[0].operand_types = vec![67];
+        let mut after = function(
+            2,
+            "sub_2000",
+            &[
+                ("cmp", "x2, #0x40"),
+                ("b.ls", "0x2010"),
+                ("bl", "___memcpy_chk"),
+                ("ret", ""),
+            ],
+            &[],
+        );
+        after.instructions[2].operand_types = vec![67];
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        let security = &matches[0].security;
+        assert_eq!(security.facts.guard, 2);
+        assert_eq!(security.facts.numeric, 2);
+        assert_eq!(security.facts.memory, 1);
+        assert_eq!(security.state, SecurityRelevanceState::Strong);
+        assert!(security.direct_score <= security.score);
+    }
+
+    #[test]
+    fn security_lattice_score_is_monotone_and_direct_bounded() {
+        // High linear score + propagated pattern must not drop down to 0.58.
+        let direct = SecurityFacts {
+            authentication: 1,
+            protocol_state: 1,
+            guard: 2,
+            cryptography: 2,
+            numeric: 2,
+            memory: 2,
+            capability: 2,
+            ..Default::default()
+        };
+        let (_, plain) = score(&direct, &direct, false);
+        let (_, propagated) = score(&direct, &direct, true);
+        assert!(
+            propagated >= plain,
+            "propagated ({propagated}) must not be less than plain ({plain})"
+        );
+        // Joining additional positive facts must never reduce score.
+        let mut richer = direct.clone();
+        richer.external_input = 2;
+        let (_, richer_score) = score(&richer, &richer, true);
+        assert!(richer_score >= propagated);
+    }
+
+    #[test]
+    fn false_word_extensions_do_not_trigger_security_or_capability() {
+        assert!(!contains_any("copyright 2026", CAPABILITY));
+        assert!(contains_any("copyright 2026", MAINTENANCE));
+        assert!(!contains_any("author_name", AUTH));
+        assert!(!contains_any("sql_statement", STATE));
+        assert!(!contains_any("is_ready", CAPABILITY));
+        assert!(!contains_any("freeze_state", MEMORY));
+        assert!(contains_any("free_buffer", MEMORY));
+        // CamelCase boundaries must still match security vocabulary.
+        assert!(contains_any("SaveAdvertisedAuthTypes", AUTH));
+        assert!(contains_any("SendRSAResponse", CRYPTO));
+        assert!(contains_any("HandleViewerAuthenticationMessages", AUTH));
+        assert!(contains_any("CreateFileW", CAPABILITY));
+        assert!(contains_any("ExFreePool", MEMORY));
+        assert!(!contains_any("AuthorName", AUTH));
+    }
+
+    #[test]
+    fn baseline_name_supplies_context_when_target_is_stripped() {
+        let before = function(1, "HandleAuthTypeMessage", &[("mov", "x0")], &[]);
+        let after = function(2, "sub_2000", &[("mov", "x0"), ("cmp", "auth_state")], &[]);
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert_eq!(matches[0].security.facts.external_input, 1);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+    }
+
+    #[test]
+    fn recursive_function_does_not_self_propagate() {
+        let before = function(1, "rec", &[("ret", "")], &[]);
+        let mut after = function(2, "rec", &[("cmp", "x0"), ("bl", "create_file")], &[]);
+        after.instructions[1].operand_types = vec![64];
+        after.callees = vec![2];
+        after.callers = vec![2];
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert!(!matches[0].security.propagated);
     }
 }

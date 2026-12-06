@@ -38,7 +38,7 @@ struct PatchChangedLine
 
 struct PatchSignature
 {
-	static constexpr uint32_t CurrentSchemaVersion = 16;
+	static constexpr uint32_t CurrentSchemaVersion = 17;
 	uint32_t schemaVersion = CurrentSchemaVersion;
 	FunctionFamilyId family = 0;
 	std::string vulnerableBinaryIdentity;

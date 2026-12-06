@@ -4,8 +4,8 @@ This file preserves earlier schema notes and validation measurements that were
 previously part of [How Binja Diff View works](how-it-works.md). Entries
 describe the behavior and results at the time they were recorded; later schemas
 supersede parts of them. For current behavior, see the main document. Match
-schema 26 is current. Changes in schemas 23 and 24 were not recorded separately
-here.
+schema 27 (and patch-signature schema 17) is current. Changes in schemas 23 and
+24 were not recorded separately here.
 
 Some measurements rely on private inputs that are not in this repository, such
 as analyst-labelled BNDBs and `strings_delta.csv`. They are recorded as
@@ -57,6 +57,38 @@ evidence and cannot be reproduced from the repository alone.
   It scores patch blocks by diff indices so structured nodes may safely share a
   source address. Graph-local labels and generated jump-table relocations are
   cosmetic; changed bounds and call targets remain semantic.
+- schema 27 / patch-signature schema 17 fixes matching accuracy, security
+  lattice soundness, and engine performance:
+  - **Matching:** Removes incoming `callers.len()` from the `Exact` key so new
+    call sites do not strip binding-anchor status from unchanged callees;
+    requires `>= 3` basic blocks for `MdIndex`; requires `>= 10%` instruction or
+    block overlap for `Structural` (dropping false cross-architecture matches on
+    `nwifi.sys x64 → screensharingd arm64e` from 21 to 0); adds multi-pass
+    call-graph drill-down from high-confidence unambiguous matches; rebalances
+    body weights (`instruction 0.30`, `cfg 0.25`, `bb 0.15`, `call 0.15` with
+    named/imported callee Jaccard, `edge 0.15`); uses Laplace-smoothed `0.08`
+    neighborhood tie-breaking; preserves typed `IntegerToken` constants; and
+    uses `u64` feature histograms, flat Hungarian buffers, bounded fuzzy DP
+    pruning, and `FxHashMap`/`FxHashSet` in `block.rs`.
+  - **Security lattice (Rust & C++):** Adds ARM64/x86/ARM32/RISC-V branchless
+    guards, explicit overflow branches (`jo`, `b.vs`), and unsigned bounds
+    branches on existing memory sinks; expands memory/lifetime sink vocabulary;
+    enforces strict lattice monotonicity (`direct_score <= score`); preserves
+    CamelCase boundaries while excluding false word extensions (`copyright`,
+    `author`, `statement`, `ready`, `freeze`); excludes self-loops; retains
+    baseline name context when the target is stripped; and aligns C++
+    patch-signature relevance (excluding `->`/`<<`/`>>` from guard `<`/`>`,
+    moving strings to context-only, and ignoring trivial `0`/`1`/`-1` constants).
+  - **Real-BNDB validation (Commercial headless & Personal GUI):**
+    `memcpy_fixture` `copy_record` promotes from `Possible 40.5%` to
+    `Strong 87.0%`; `nwifi.sys 18874 → 20680` matches 1,005/1,005 (99.94% mean
+    sim, 0.03 s) with `Dot11Translate80211ToEthernetNdisPacket` promoted to
+    `Strong 87.0%` and zero noise on the other 10 changed functions;
+    `screensharingd 26.6 → 26.6.1` matches 1,884–1,888 (99.66%–99.7% mean sim,
+    0.05 s) with all 6 Relevant rows belonging to the authentication patch;
+    `ffmpeg-7.0 → 7.0.1 → 7.0.2` matches 837/837 (100% coverage, 99.84%–99.99%
+    mean sim); and `ffmpeg-5.1.6 → 6.1.2 → 7.1.1` builds 970 families across
+    major releases (94.6%–95.0% mean sim).
 - schema 26 / extraction schema 13 fixes two ways a real patch was hidden.
   - Literal operands typed as addresses. x86 renders every immediate whose
     operand width equals the address size as `PossibleAddressToken`, which the

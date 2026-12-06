@@ -184,10 +184,11 @@ release engine:
 python3 tests/accuracy_memcpy_fixture.py build/rust-engine-target/release/librust_diff.dylib
 ```
 
-The schema-26 baseline is five correct pairs, zero wrong pairs, 100% recall,
+The schema-27 baseline is five correct pairs, zero wrong pairs, 100% recall,
 and the same mapping in both directions. The changed wrapper's body score is
-0.158, below the call-neighborhood gate. It is accepted as a CallGraph match
-because it is the only unmatched neighbor of two agreeing matched anchors. Its
+0.139 (0.158 under schema 26), below the call-neighborhood gate. It is accepted
+as a CallGraph match because it is the only unmatched neighbor of two agreeing
+matched anchors, and its security lattice state is `Strong` (0.87). Its
 confidence is capped at 50%. The Rust tests also require that a second
 competing counterpart, or an unrelated body, prevents that match.
 This small fixture measures the formerly missed wrapper and guards against regressions. It
@@ -323,6 +324,14 @@ baseline, with bit-for-bit identical result SHA-256 digests on every case:
 | `benchmark_il_alignment.py` | equal / shifted | 16.57 ms / 16.38 ms | 1.13 ms / 4.13 ms | 14.6× / 4.0× |
 | `benchmark_il_alignment.py` | unrelated-skew / token-shifted | 58.07 ms / 0.54 ms | 19.87 ms / 0.29 ms | 2.9× / 1.8× |
 | `binja_diff_export_benchmark` (20,000 families) | JSON / CSV | — | 174.7 ms / 33.7 ms | — |
+
+Schema 27 release benchmark medians against the `v0.1.12` (`fcaabb1`) baseline:
+
+| Benchmark | Case | `v0.1.12` median | Schema 27 median | Change |
+| --- | --- | ---: | ---: | ---: |
+| 10×200 corpus (45 pairs) | JSON / prepared | 279.9 ms / 120.0 ms | 257.6 ms / 116.8 ms | -8.0% / -2.7% |
+| 10×200 prepared snapshots | estimated heap | 41.32 MB | 38.09 MB | -7.8% |
+| `benchmark_block_pruning.py` | equal / unrelated | 0.81 ms / 1.62 ms | 0.78 ms / 1.48 ms | -3.7% / -8.6% |
 
 Store generated replay responses, detailed summaries, and benchmark runs under
 `build/`. They remain local and ignored by Git.

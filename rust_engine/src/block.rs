@@ -15,9 +15,9 @@
 //! `cosmetic`, not `changed`.
 
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHasher};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use crate::il::{
@@ -144,8 +144,8 @@ fn prepare(
     rename_map: &HashMap<String, String>,
     addr_map: &HashMap<String, String>,
     variable_map: &VariableMap,
-) -> HashMap<usize, Prep> {
-    let mut preds: HashMap<usize, Vec<usize>> = HashMap::new();
+) -> FxHashMap<usize, Prep> {
+    let mut preds: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
     for b in &f.blocks {
         for &s in &b.successors {
             preds.entry(s).or_default().push(b.index);
@@ -220,7 +220,7 @@ fn maximum_line_similarity(a: &Prep, b: &Prep) -> f64 {
     }
 }
 
-fn prepare_line_counts(prep: &mut HashMap<usize, Prep>, matched: &HashSet<usize>) {
+fn prepare_line_counts(prep: &mut FxHashMap<usize, Prep>, matched: &FxHashSet<usize>) {
     // Short blocks are cheaper to align directly. Equal blocks have already
     // been seeded and never enter propagation or the global fallback.
     const MIN_LINES_FOR_BOUND: usize = 8;
@@ -237,9 +237,9 @@ fn prepare_line_counts(prep: &mut HashMap<usize, Prep>, matched: &HashSet<usize>
 }
 
 fn cached_line_similarity(
-    cache: &mut HashMap<(usize, usize), f64>,
-    prep_a: &HashMap<usize, Prep>,
-    prep_b: &HashMap<usize, Prep>,
+    cache: &mut FxHashMap<(usize, usize), f64>,
+    prep_a: &FxHashMap<usize, Prep>,
+    prep_b: &FxHashMap<usize, Prep>,
     a: usize,
     b: usize,
 ) -> f64 {
@@ -263,7 +263,7 @@ fn status_of(pa: &Prep, pb: &Prep) -> BlockStatus {
 /// Compare outgoing CFG targets through the completed block correspondence.
 /// Indices and edge enumeration order can change without a semantic change;
 /// missing, additional, or retargeted edges cannot. Preserve edge multiplicity.
-fn successors_equal(pa: &Prep, pb: &Prep, mapping: &HashMap<usize, usize>) -> bool {
+fn successors_equal(pa: &Prep, pb: &Prep, mapping: &FxHashMap<usize, usize>) -> bool {
     if pa.succs.len() != pb.succs.len() {
         return false;
     }
@@ -299,8 +299,8 @@ fn successors_equal(pa: &Prep, pb: &Prep, mapping: &HashMap<usize, usize>) -> bo
 /// accepted pairs; updates the matched sets.
 fn greedy_assign(
     mut candidates: Vec<(f64, usize, usize)>,
-    matched_a: &mut HashSet<usize>,
-    matched_b: &mut HashSet<usize>,
+    matched_a: &mut FxHashSet<usize>,
+    matched_b: &mut FxHashSet<usize>,
     threshold: f64,
 ) -> Vec<(usize, usize, f64)> {
     // A NaN score would compare as equal to everything and pass the threshold
@@ -345,10 +345,10 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
         v
     };
 
-    let mut matched_a: HashSet<usize> = HashSet::new();
-    let mut matched_b: HashSet<usize> = HashSet::new();
+    let mut matched_a: FxHashSet<usize> = FxHashSet::default();
+    let mut matched_b: FxHashSet<usize> = FxHashSet::default();
     let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
-    let mut similarity_cache: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut similarity_cache: FxHashMap<(usize, usize), f64> = FxHashMap::default();
 
     // 1a. Entry blocks always correspond (a function relates to its entry by
     // definition; the pair's *status* still reflects how much it changed).
@@ -371,11 +371,11 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
 
     // 1b. Exact-hash seeding: canonical block keys that occur exactly once on
     // each side are unambiguous matches.
-    let mut by_key_a: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_key_a: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for &id in &ids_a {
         by_key_a.entry(&prep_a[&id].canon_key).or_default().push(id);
     }
-    let mut by_key_b: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_key_b: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for &id in &ids_b {
         by_key_b.entry(&prep_b[&id].canon_key).or_default().push(id);
     }
@@ -408,7 +408,7 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
     // above threshold; iterate to fixpoint.
     let mut frontier: Vec<(usize, usize)> = pairs.iter().map(|&(a, b, _)| (a, b)).collect();
     while !frontier.is_empty() {
-        let mut candidate_scores: HashMap<(usize, usize), f64> = HashMap::new();
+        let mut candidate_scores: FxHashMap<(usize, usize), f64> = FxHashMap::default();
         for &(a, b) in &frontier {
             let (pa, pb) = (&prep_a[&a], &prep_b[&b]);
             for (na, nb) in [(&pa.succs, &pb.succs), (&pa.preds, &pb.preds)] {
@@ -477,7 +477,7 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
     ));
 
     pairs.sort_by_key(|&(a, _, _)| a);
-    let mapping: HashMap<usize, usize> = pairs.iter().map(|&(a, b, _)| (a, b)).collect();
+    let mapping: FxHashMap<usize, usize> = pairs.iter().map(|&(a, b, _)| (a, b)).collect();
     let out_pairs: Vec<BlockPair> = pairs
         .iter()
         .map(|&(a, b, sim)| {
@@ -589,7 +589,7 @@ mod tests {
 
     #[test]
     fn greedy_assign_skips_non_finite_scores() {
-        let (mut matched_a, mut matched_b) = (HashSet::new(), HashSet::new());
+        let (mut matched_a, mut matched_b) = (FxHashSet::default(), FxHashSet::default());
         let accepted = greedy_assign(
             vec![
                 (f64::NAN, 0, 0),

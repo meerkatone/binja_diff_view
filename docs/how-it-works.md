@@ -461,17 +461,39 @@ The matcher deliberately favors predictable runtime on large binaries:
   nominate up to 48 candidates in each direction outside the size shortlist,
   provided instruction-content overlap is at least 50%. Very large equal-size
   groups still require linear cheap ranking per function;
-- schema 26 accepts a CallGraph pair whose body score is below the relaxed
-  neighborhood threshold when call-graph position forces it. The pair must be
-  the only unmatched candidate on both sides of a binding anchor's caller or
-  callee set. At least two matched neighbors must agree, none may disagree,
-  and the bodies must share instruction content. Security patches that add a
-  guard block to a small function routinely fall below the body threshold:
-  the memcpy fixture's `copy_record` scores 0.158. Before schema 26 the patch
-  appeared as one removed and one added function, with no side-by-side diff.
-  Such pairs report their low similarity unchanged, and their confidence is
-  capped at 50%. One witness is not enough, because it cannot distinguish a
-  patched function from a replaced one;
+- schema 27 refines both matching accuracy and performance:
+  - the `Exact` key uses instruction content hash, WL CFG hash, and outgoing
+    callee count only, excluding incoming caller count so adding a call site
+    elsewhere in the binary does not demote an unchanged callee out of `Exact`
+    or strip its binding-anchor status;
+  - `MdIndex` requires at least three basic blocks (matching `Structural`) to
+    avoid quadratic degenerate two-block buckets;
+  - `Structural` requires at least 10% instruction or block-mnemonic overlap
+    when both functions have instructions, eliminating cross-architecture and
+    unrelated-CFG false positives;
+  - `CallGraph` propagation runs binding-anchor matching first (including
+    structurally-forced unique pairs), then drills down up to five additional
+    rounds from high-confidence unambiguous matches (`similarity >= 0.80`,
+    `ambiguity_margin >= 0.05`, zero contradictions);
+  - body similarity weights instruction content at 0.30, CFG at 0.25, basic
+    blocks at 0.15, calls at 0.15 (blending degree with named/imported callee
+    Jaccard overlap), and edges at 0.15; neighborhood tie-breaking uses a
+    Laplace-smoothed `0.08` weight; feature histograms and typed `IntegerToken`
+    constants store `u64` keys, the Hungarian solver uses flat buffers, and
+    fuzzy matching prunes via `comprehensive_similarity_bounded` before running
+    the quadratic sequence DP;
+- schema 26 introduced, and schema 27 retains, structurally-forced CallGraph
+  matching when a pair's body score is below the relaxed neighborhood threshold
+  and call-graph position forces it. The pair must be the only unmatched
+  candidate on both sides of a binding anchor's caller or callee set. At least
+  two matched neighbors must agree, none may disagree, and the bodies must share
+  instruction content. Security patches that add a guard block to a small
+  function routinely fall below the body threshold: the memcpy fixture's
+  `copy_record` scores 0.139 under schema 27 (0.158 under schema 26). Before
+  schema 26 the patch appeared as one removed and one added function, with no
+  side-by-side diff. Such pairs report their low similarity unchanged, and their
+  confidence is capped at 50%. One witness is not enough, because it cannot
+  distinguish a patched function from a replaced one;
 - unmatched functions can receive a review hint when a unique pair shares a
   reciprocal accepted caller and callee, at least one witness is binding, and
   their instruction content overlaps. Conflicting accepted neighbors and
@@ -513,8 +535,20 @@ scored in a finite product lattice over direct patch-delta facts:
   literal, so `/etc/AuthV1Policy` → `/etc/UserV2Policy` still changes
   authentication and identity context. Strings without a path separator are
   never masked, and evidence labels come from the original text.
-- Conditional x86 jumps and ARM condition branches count as guards; ARM bitwise
-  operations and unconditional branches do not.
+- Conditional x86 jumps, ARM/RISC-V condition branches, and branchless guard
+  instructions (`cmov*`, `setcc`, `csel`, `cset`, `cmn`, `tst`, `ccmp`) count as
+  guards; ARM bitwise operations and unconditional branches do not. Explicit
+  overflow branches (`jo`, `jno`, `b.vs`, `b.vc`, `into`) and unsigned bounds
+  branches (`b.ls`, `b.hi`, `ja`, `jb`, ...) added in a function with an
+  existing memory/lifetime sink record direct `numeric` evidence (`2`).
+- Vocabulary matching enforces word-start boundaries on short/ambiguous terms
+  while preserving CamelCase boundaries (`SendRSAResponse`,
+  `SaveAdvertisedAuthTypes`, `CreateFileW`, `ExFreePool`) and excluding known
+  false extensions (`copyright`, `author`, `statement`, `ready`, `freeze`).
+- Baseline function names supply level-1 context when the patched target is
+  stripped, recursive self-edges are excluded from propagation, and lattice
+  scoring is strictly monotone (`direct_score <= score`; propagated patterns
+  take `linear.max(0.58)`).
 - Generated `WPP_<hex>_Traceguids` operands are treated as instrumentation
   identity churn, so they alone do not supply maintenance (logging)
   counter-evidence. Ordinary tracing changes still do.
@@ -533,12 +567,17 @@ on. The result is `Unknown`, `Possible`, `Strong`, or `Conflicting`:
 - Byte-size filters are independent of security scores, so low-scoring
   structural changes remain reachable.
 
-Patch signatures (signature schema 16) record whole-block insertions and
+Patch signatures (signature schema 17) record whole-block insertions and
 deletions as semantic lines and treat a confirmed absent anchor block as
 evaluated zero-similarity evidence. They prefer HLIL over MLIL, retain line
 addresses for navigation, and score patch blocks by diff index so structured
 nodes can share a source address. Graph-local labels and generated jump-table
 relocations are cosmetic; changed bounds and call targets remain semantic.
+Signature schema 17 aligns the C++ security-relevance lattice with the Rust
+engine: relational guard detection excludes pointer dereferences (`->`) and bit
+shifts (`<<`, `>>`), short vocabulary terms enforce word-start and CamelCase
+boundaries, string references supply context only, and trivial constants (`0`,
+`1`, `-1`) do not flag numeric risk.
 
 Security labels are heuristic triage, not vulnerability findings. The rules
 above are the current ones; earlier schemas used different filters, recorded in
@@ -655,7 +694,7 @@ identities as block matching. A changed use of a local established in another
 block therefore remains visible in the inline highlights. Meaningful variable
 names retain numeric suffixes; generated argument indices remain distinct,
 while recognized generated duplicate suffixes stay cosmetic. Patch-signature
-schema 16 rejects signatures computed before these fixes.
+schema 17 rejects signatures computed before these fixes.
 
 The Rust IL and block JSON endpoints also accept `generatedVariable` tokens
 (case-insensitive) from other frontends. Each distinct trimmed name receives a

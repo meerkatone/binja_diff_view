@@ -285,12 +285,12 @@ impl TrustedMatchEvidence {
 
     fn pairing_score(&self, a: usize, b: usize, body_score: f64) -> f64 {
         let (positive, negative) = self.neighbor_counts(a, b);
-        let neighborhood = if positive + negative == 0 {
-            0.5
-        } else {
-            positive as f64 / (positive + negative) as f64
-        };
-        (0.98 * body_score + 0.02 * neighborhood).clamp(0.0, 1.0)
+        // Laplace-smoothed call-neighborhood ratio: neutral (0.5) with no
+        // evidence, strictly monotone in agreeing neighbors, anti-monotone in
+        // contradictions, and strong enough (0.08 weight) to disambiguate ties
+        // cleanly above the 0.01 ambiguity margin.
+        let neighborhood = (positive as f64 + 0.5) / (positive as f64 + negative as f64 + 1.0);
+        (0.92 * body_score + 0.08 * neighborhood).clamp(0.0, 1.0)
     }
 }
 
@@ -533,10 +533,11 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let real_columns = side_b.len();
     let columns = real_columns + rows;
     const MISSING: f64 = 1_000_000.0;
-    let mut costs = vec![vec![MISSING; columns]; rows];
-    let mut edge_idx = vec![vec![None; real_columns]; rows];
-    for row in &mut costs {
-        row[real_columns..].fill(0.0);
+    let mut costs = vec![MISSING; rows * columns];
+    let mut edge_idx = vec![None; rows * real_columns];
+    for r in 0..rows {
+        let row_start = r * columns;
+        costs[row_start + real_columns..row_start + columns].fill(0.0);
     }
     // Pairing scores are in [0, 1]. A bonus larger than the maximum number of
     // real pairs makes one additional qualified edge worth more than every
@@ -545,8 +546,8 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
     for (idx, candidate) in candidates.iter().enumerate() {
         let r = index_a[&candidate.a];
         let c = index_b[&candidate.b];
-        costs[r][c] = -(cardinality_bonus + candidate.pairing_score);
-        edge_idx[r][c] = Some(idx);
+        costs[r * columns + c] = -(cardinality_bonus + candidate.pairing_score);
+        edge_idx[r * real_columns + c] = Some(idx);
     }
 
     // Rectangular Hungarian algorithm for minimum cost (rows <= columns).
@@ -554,21 +555,24 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let mut v = vec![0.0; columns + 1];
     let mut p = vec![0usize; columns + 1];
     let mut way = vec![0usize; columns + 1];
+    let mut minv = vec![f64::INFINITY; columns + 1];
+    let mut used = vec![false; columns + 1];
     for row in 1..=rows {
         p[0] = row;
         let mut column0 = 0usize;
-        let mut minv = vec![f64::INFINITY; columns + 1];
-        let mut used = vec![false; columns + 1];
+        minv.fill(f64::INFINITY);
+        used.fill(false);
         loop {
             used[column0] = true;
             let row0 = p[column0];
+            let cost_row = (row0 - 1) * columns;
             let mut delta = f64::INFINITY;
             let mut column1 = 0usize;
             for column in 1..=columns {
                 if used[column] {
                     continue;
                 }
-                let current = costs[row0 - 1][column - 1] - u[row0] - v[column];
+                let current = costs[cost_row + column - 1] - u[row0] - v[column];
                 if current < minv[column] {
                     minv[column] = current;
                     way[column] = column0;
@@ -605,10 +609,10 @@ fn optimal_component(candidates: Vec<Candidate>) -> Vec<Candidate> {
     let mut selected = Vec::new();
     for column in 1..=real_columns {
         let row = p[column];
-        if row == 0 || costs[row - 1][column - 1] >= MISSING {
+        if row == 0 || costs[(row - 1) * columns + column - 1] >= MISSING {
             continue;
         }
-        if let Some(idx) = edge_idx[row - 1][column - 1] {
+        if let Some(idx) = edge_idx[(row - 1) * real_columns + column - 1] {
             if let Some(candidate) = slots[idx].take() {
                 selected.push(candidate);
             }
@@ -722,7 +726,7 @@ pub(crate) struct PreparedMatching {
     ordered: Option<Vec<FunctionInfo>>,
     features: Vec<FunctionFeatures>,
     md: Vec<Option<String>>,
-    exact: Vec<Option<(String, String, String)>>,
+    exact: Vec<Option<(String, String, usize)>>,
 }
 
 impl PreparedMatching {
@@ -762,7 +766,9 @@ impl PreparedMatching {
                 if cancelled() {
                     bail!("function preparation cancelled");
                 }
-                Ok((!f.basic_blocks.is_empty() && !f.instructions.is_empty())
+                // Require at least 3 basic blocks so trivial 2-block functions
+                // do not collapse into one giant O(N^2) MD-index bucket.
+                Ok((f.basic_blocks.len() >= 3 && !f.instructions.is_empty())
                     .then(|| DiffAlgorithms::calculate_md_index(f)))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -772,11 +778,14 @@ impl PreparedMatching {
                 if cancelled() {
                     bail!("function preparation cancelled");
                 }
+                // Exclude incoming caller count from the exact body key: adding
+                // a new call site elsewhere in the binary does not change a
+                // callee's body and must not strip its exact binding anchor.
                 Ok((!f.instructions.is_empty()).then(|| {
                     (
                         DiffAlgorithms::calculate_instruction_content_hash(f),
                         f.cfg_hash.clone(),
-                        f.call_graph_hash.clone(),
+                        f.callees.len(),
                     )
                 }))
             })
@@ -816,12 +825,12 @@ impl PreparedMatching {
                 .flatten()
                 .map(String::capacity)
                 .sum::<usize>()
-            + self.exact.capacity() * std::mem::size_of::<Option<(String, String, String)>>()
+            + self.exact.capacity() * std::mem::size_of::<Option<(String, String, usize)>>()
             + self
                 .exact
                 .iter()
                 .flatten()
-                .map(|(a, b, c)| a.capacity() + b.capacity() + c.capacity())
+                .map(|(a, b, _)| a.capacity() + b.capacity())
                 .sum::<usize>()
     }
 }
@@ -1754,7 +1763,17 @@ impl MatchingEngine {
                                 &features_a[idx_a],
                                 &features_b[idx],
                             );
-                        if similarity >= min_similarity {
+                        // Structural (WL CFG hash) equality alone can reach ~0.47
+                        // purely from CFG+edge weights when both functions have
+                        // the same small graph shape (even across unrelated
+                        // architectures). Require nonzero instruction/block
+                        // content overlap when instructions are present.
+                        let structural_body_ok = match_type != MatchType::Structural
+                            || func_a.instructions.is_empty()
+                            || functions_b[idx].instructions.is_empty()
+                            || details.instruction_similarity >= 0.10
+                            || details.bb_similarity >= 0.10;
+                        if similarity >= min_similarity && structural_body_ok {
                             let body_pairing_score = DiffAlgorithms::pairing_score(
                                 func_a,
                                 &functions_b[idx],
@@ -1802,9 +1821,10 @@ impl MatchingEngine {
         true
     }
 
-    /// Compare unmatched neighbors of binding seeds with a relaxed threshold.
-    /// Resolve competing neighborhoods together; inferred pairs never seed
-    /// another round of matching evidence.
+    /// Compare unmatched neighbors of binding seeds, then iteratively drill
+    /// down through high-confidence unambiguous matches (BinDiff/Diaphora-style
+    /// call-graph propagation). Structurally-forced low-similarity matches are
+    /// restricted to binding anchors so speculative pairs cannot cascade.
     #[allow(clippy::too_many_arguments)]
     fn call_graph_propagation(
         &self,
@@ -1819,131 +1839,180 @@ impl MatchingEngine {
         cancelled: &(dyn Fn() -> bool + Sync),
     ) -> bool {
         let relaxed_threshold = (self.similarity_threshold - 0.25).max(0.35);
+        const MAX_PROPAGATION_ROUNDS: usize = 6;
+        const HIGH_CONF_SIMILARITY: f64 = 0.80;
+        const HIGH_CONF_MARGIN: f64 = 0.05;
 
+        let indices_a: FxHashMap<u64, usize> = functions_a
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.address, i))
+            .collect();
+        let indices_b: FxHashMap<u64, usize> = functions_b
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.address, i))
+            .collect();
+
+        let mut visited_seeds: FxHashSet<(usize, usize)> = FxHashSet::default();
         let mut worklist: Vec<(usize, usize)> =
             evidence.anchors_a.iter().map(|(&a, &b)| (a, b)).collect();
         worklist.sort_unstable();
-        let mut scored_by_pair = FxHashMap::default();
-        // Pairs accepted on call-graph structure despite a body score below the
-        // relaxed threshold. A security patch that adds a guard block to a
-        // small function can halve its body similarity (the fixture's
-        // copy_record scores 0.16), yet it remains the only unmatched callee or
-        // caller at the same matched call sites.
-        let mut forced = FxHashSet::default();
+        visited_seeds.extend(worklist.iter().copied());
 
-        for (anchor_a, anchor_b) in worklist {
-            if cancelled() {
-                return false;
-            }
-            // Two deduplicated neighborhoods: callees of the anchors, then callers.
-            let neighborhoods = [
-                (&evidence.callees_a[anchor_a], &evidence.callees_b[anchor_b]),
-                (&evidence.callers_a[anchor_a], &evidence.callers_b[anchor_b]),
-            ];
-
-            for (neighbors_a, neighbors_b) in neighborhoods {
-                let mut cand_a: Vec<usize> = neighbors_a
+        // Round 0 uses binding anchors (allowing structurally-forced unique
+        // matches); subsequent rounds expand from high-confidence unambiguous
+        // matches already accepted in earlier phases or rounds.
+        for round in 0..MAX_PROPAGATION_ROUNDS {
+            let allow_forced = round == 0;
+            if round > 0 {
+                let mut next_seeds: Vec<(usize, usize)> = matches
                     .iter()
-                    .copied()
-                    .filter(|i| !used_a.contains(i))
+                    .filter_map(|m| {
+                        let a = *indices_a.get(&m.function_a.address)?;
+                        let b = *indices_b.get(&m.function_b.address)?;
+                        if visited_seeds.contains(&(a, b)) {
+                            return None;
+                        }
+                        let high_conf = m.similarity >= HIGH_CONF_SIMILARITY
+                            && m.ambiguity_margin >= HIGH_CONF_MARGIN
+                            && evidence.neighbor_counts(a, b).1 == 0;
+                        high_conf.then_some((a, b))
+                    })
                     .collect();
-                let mut cand_b: Vec<usize> = neighbors_b
-                    .iter()
-                    .copied()
-                    .filter(|i| !used_b.contains(i))
-                    .collect();
-
-                if cand_a.is_empty() || cand_b.is_empty() {
-                    continue;
+                if next_seeds.is_empty() {
+                    break;
                 }
-                cand_a.sort_unstable();
-                cand_b.sort_unstable();
-                let unique_neighbor = cand_a.len() == 1 && cand_b.len() == 1;
+                next_seeds.sort_unstable();
+                visited_seeds.extend(next_seeds.iter().copied());
+                worklist = next_seeds;
+            }
+            if worklist.is_empty() {
+                continue;
+            }
 
-                // Score all pairs in this (small) neighborhood, then accept
-                // greedily best-first for deterministic, conflict-free picks.
-                for &ia in &cand_a {
-                    for &ib in &cand_b {
-                        if cancelled() {
-                            return false;
-                        }
-                        if !evidence.allows(ia, ib) || scored_by_pair.contains_key(&(ia, ib)) {
-                            continue;
-                        }
-                        let (similarity, details) =
-                            DiffAlgorithms::compute_match_details_with_features(
-                                &functions_a[ia],
-                                &functions_b[ib],
-                                &features_a[ia],
-                                &features_b[ib],
-                            );
-                        // Structure alone needs two independent matched
-                        // neighbors that agree, none that disagree, and some
-                        // shared body content. One witness cannot tell a
-                        // patched function from a replaced one.
-                        let structurally_forced = similarity < relaxed_threshold
-                            && unique_neighbor
-                            && similarity > 0.0
-                            && DiffAlgorithms::instruction_content_overlap(
-                                &features_a[ia],
-                                &features_b[ib],
-                            ) > 0.0
-                            && {
-                                let (support, contradictions) = evidence.neighbor_counts(ia, ib);
-                                support >= 2 && contradictions == 0
-                            };
-                        if structurally_forced {
-                            forced.insert((ia, ib));
-                        }
-                        if similarity >= relaxed_threshold || structurally_forced {
-                            let body_pairing_score = DiffAlgorithms::pairing_score(
-                                &functions_a[ia],
-                                &functions_b[ib],
-                                similarity,
-                                &details,
-                            );
-                            let pairing_score = evidence.pairing_score(ia, ib, body_pairing_score);
-                            scored_by_pair.insert(
-                                (ia, ib),
-                                Candidate {
-                                    a: ia,
-                                    b: ib,
+            let mut scored_by_pair = FxHashMap::default();
+            let mut forced = FxHashSet::default();
+
+            for &(anchor_a, anchor_b) in &worklist {
+                if cancelled() {
+                    return false;
+                }
+                // Two deduplicated neighborhoods: callees of the seed, then callers.
+                let neighborhoods = [
+                    (&evidence.callees_a[anchor_a], &evidence.callees_b[anchor_b]),
+                    (&evidence.callers_a[anchor_a], &evidence.callers_b[anchor_b]),
+                ];
+
+                for (neighbors_a, neighbors_b) in neighborhoods {
+                    let mut cand_a: Vec<usize> = neighbors_a
+                        .iter()
+                        .copied()
+                        .filter(|i| !used_a.contains(i))
+                        .collect();
+                    let mut cand_b: Vec<usize> = neighbors_b
+                        .iter()
+                        .copied()
+                        .filter(|i| !used_b.contains(i))
+                        .collect();
+
+                    if cand_a.is_empty() || cand_b.is_empty() {
+                        continue;
+                    }
+                    cand_a.sort_unstable();
+                    cand_b.sort_unstable();
+                    let unique_neighbor = cand_a.len() == 1 && cand_b.len() == 1;
+
+                    for &ia in &cand_a {
+                        for &ib in &cand_b {
+                            if cancelled() {
+                                return false;
+                            }
+                            if !evidence.allows(ia, ib) || scored_by_pair.contains_key(&(ia, ib)) {
+                                continue;
+                            }
+                            let (similarity, details) =
+                                DiffAlgorithms::compute_match_details_with_features(
+                                    &functions_a[ia],
+                                    &functions_b[ib],
+                                    &features_a[ia],
+                                    &features_b[ib],
+                                );
+                            // Structure alone needs two independent matched
+                            // neighbors that agree, none that disagree, and some
+                            // shared body content. One witness cannot tell a
+                            // patched function from a replaced one.
+                            let structurally_forced = allow_forced
+                                && similarity < relaxed_threshold
+                                && unique_neighbor
+                                && similarity > 0.0
+                                && DiffAlgorithms::instruction_content_overlap(
+                                    &features_a[ia],
+                                    &features_b[ib],
+                                ) > 0.0
+                                && {
+                                    let (support, contradictions) =
+                                        evidence.neighbor_counts(ia, ib);
+                                    support >= 2 && contradictions == 0
+                                };
+                            if structurally_forced {
+                                forced.insert((ia, ib));
+                            }
+                            if similarity >= relaxed_threshold || structurally_forced {
+                                let body_pairing_score = DiffAlgorithms::pairing_score(
+                                    &functions_a[ia],
+                                    &functions_b[ib],
                                     similarity,
-                                    pairing_score,
-                                    ambiguity_margin: 0.0,
-                                    details,
-                                },
-                            );
+                                    &details,
+                                );
+                                let pairing_score =
+                                    evidence.pairing_score(ia, ib, body_pairing_score);
+                                scored_by_pair.insert(
+                                    (ia, ib),
+                                    Candidate {
+                                        a: ia,
+                                        b: ib,
+                                        similarity,
+                                        pairing_score,
+                                        ambiguity_margin: 0.0,
+                                        details,
+                                    },
+                                );
+                            }
                         }
                     }
                 }
             }
-        }
-        let mut candidates: Vec<Candidate> = scored_by_pair.into_values().collect();
-        candidates.sort_by_key(|candidate| (candidate.a, candidate.b));
-        for candidate in assign_candidates(candidates) {
-            if cancelled() {
-                return false;
+            let mut candidates: Vec<Candidate> = scored_by_pair.into_values().collect();
+            candidates.sort_by_key(|candidate| (candidate.a, candidate.b));
+            let accepted = assign_candidates(candidates);
+            if accepted.is_empty() && round > 0 {
+                break;
             }
-            let structurally_forced = forced.contains(&(candidate.a, candidate.b));
-            Self::push_match(
-                matches,
-                used_a,
-                used_b,
-                functions_a,
-                functions_b,
-                candidate.a,
-                candidate.b,
-                candidate.similarity,
-                candidate.ambiguity_margin,
-                candidate.details,
-                MatchType::CallGraph,
-            );
-            if structurally_forced {
-                // Identity rests on call-graph position, not on the body.
-                // Present it as a review-level correspondence.
-                if let Some(last) = matches.last_mut() {
-                    last.confidence = last.confidence.min(0.5);
+            for candidate in accepted {
+                if cancelled() {
+                    return false;
+                }
+                let structurally_forced = forced.contains(&(candidate.a, candidate.b));
+                Self::push_match(
+                    matches,
+                    used_a,
+                    used_b,
+                    functions_a,
+                    functions_b,
+                    candidate.a,
+                    candidate.b,
+                    candidate.similarity,
+                    candidate.ambiguity_margin,
+                    candidate.details,
+                    MatchType::CallGraph,
+                );
+                if structurally_forced {
+                    // Identity rests on call-graph position, not on the body.
+                    // Present it as a review-level correspondence.
+                    if let Some(last) = matches.last_mut() {
+                        last.confidence = last.confidence.min(0.5);
+                    }
                 }
             }
         }
@@ -2052,21 +2121,22 @@ impl MatchingEngine {
                     &features_a[idx_a],
                     &features_b[idx_b],
                 );
-                // comprehensive is at most 1.0. Skip its quadratic sequence metric
-                // when no possible result could pass the configured gates.
-                let upper = primary * 0.6 + 0.4;
-                if upper < self.similarity_threshold
-                    || DiffAlgorithms::confidence_for_match(&MatchType::Heuristic, upper)
-                        < self.confidence_threshold
-                {
+                // Derive the minimum comprehensive score required to pass both
+                // the similarity and Heuristic confidence gates, and prune
+                // before running the quadratic instruction-sequence DP.
+                let min_sim_for_conf = ((self.confidence_threshold - 0.35) / 0.45).max(0.0);
+                let required_sim = self.similarity_threshold.max(min_sim_for_conf);
+                let min_comprehensive = ((required_sim - primary * 0.6) / 0.4).max(0.0);
+                if min_comprehensive > 1.0 {
                     return None;
                 }
-                let comprehensive = DiffAlgorithms::comprehensive_similarity_with_features(
+                let comprehensive = DiffAlgorithms::comprehensive_similarity_bounded(
                     func_a,
                     func_b,
                     &features_a[idx_a],
                     &features_b[idx_b],
-                );
+                    min_comprehensive,
+                )?;
                 let similarity = (primary * 0.6 + comprehensive * 0.4).clamp(0.0, 1.0);
                 if similarity < self.similarity_threshold
                     || DiffAlgorithms::confidence_for_match(&MatchType::Heuristic, similarity)
@@ -2851,6 +2921,154 @@ mod tests {
         assert!(
             paired.is_some(),
             "unique neighbor should still match despite duplicate call-site edges"
+        );
+    }
+
+    #[test]
+    fn adding_incoming_caller_does_not_break_exact_anchor() {
+        let mut a = vec![
+            spp_function("sub_1000", 0x1000, "1"),
+            spp_function("sub_1100", 0x1100, "2"),
+        ];
+        let mut b = vec![
+            spp_function("sub_2000", 0x2000, "1"),
+            spp_function("sub_2100", 0x2100, "2"),
+            spp_function("sub_2200", 0x2200, "3"),
+        ];
+        // sub_1000/sub_2000 have identical bodies, but sub_2000 gained an extra caller.
+        a[0].callers = vec![0x1100];
+        a[1].callees = vec![0x1000];
+        b[0].callers = vec![0x2100, 0x2200];
+        b[1].callees = vec![0x2000];
+        b[2].callees = vec![0x2000];
+        crate::BinaryDiffEngine::preprocess_functions(&mut a);
+        crate::BinaryDiffEngine::preprocess_functions(&mut b);
+
+        let matches = MatchingEngine::new().match_functions(&a, &b).unwrap();
+        let target = matches
+            .iter()
+            .find(|m| m.function_a.address == 0x1000)
+            .expect("exact body must still match");
+        assert_eq!(target.function_b.address, 0x2000);
+        assert_eq!(target.match_type, MatchType::Exact);
+        assert!(target.details.binding_anchor);
+    }
+
+    #[test]
+    fn multipass_call_graph_propagation_drills_down_from_high_confidence_matches() {
+        // Stripped caller matches via SmallPrimes (operand changed slightly, so
+        // NOT an Exact/Name binding anchor), then call-graph propagation drills
+        // down to match its heavily modified callee.
+        let mut caller_a = spp_function("sub_1000", 0x1000, "10");
+        let mut caller_b = spp_function("sub_2000", 0x2000, "11");
+        let mut callee_a = spp_function("sub_1100", 0x1100, "99");
+        let mut callee_b = spp_function("sub_2100", 0x2100, "99");
+        // Modify callee_b so it falls below the 0.60 fuzzy/SPP threshold (~0.45)
+        // but stays above the 0.35 call-graph relaxed threshold.
+        callee_b.instructions[1].mnemonic = "sub".into();
+        callee_b.instructions[2].mnemonic = "orr".into();
+        callee_b.basic_blocks[0].instructions = callee_b.instructions.clone();
+        caller_a.callees = vec![0x1100];
+        callee_a.callers = vec![0x1000];
+        caller_b.callees = vec![0x2100];
+        callee_b.callers = vec![0x2000];
+        let mut a = vec![caller_a, callee_a];
+        let mut b = vec![caller_b, callee_b];
+        crate::BinaryDiffEngine::preprocess_functions(&mut a);
+        crate::BinaryDiffEngine::preprocess_functions(&mut b);
+
+        let matches = MatchingEngine::new().match_functions(&a, &b).unwrap();
+        let callee_match = matches
+            .iter()
+            .find(|m| m.function_a.address == 0x1100)
+            .expect("multi-pass propagation should match callee of high-confidence match");
+        assert_eq!(callee_match.function_b.address, 0x2100);
+        assert_eq!(callee_match.match_type, MatchType::CallGraph);
+    }
+
+    #[test]
+    fn named_callee_identity_outweighs_raw_callee_count() {
+        let make = |addr: u64, callees: &[&str]| {
+            let instructions: Vec<InstructionInfo> = callees
+                .iter()
+                .enumerate()
+                .map(|(i, target)| InstructionInfo {
+                    address: addr + i as u64,
+                    mnemonic: "bl".into(),
+                    operands: vec![(*target).into()],
+                    operand_types: vec![67],
+                    length: 4,
+                    ..Default::default()
+                })
+                .collect();
+            FunctionInfo {
+                name: format!("sub_{addr:x}"),
+                address: addr,
+                basic_blocks: vec![BasicBlockInfo {
+                    address: addr,
+                    instructions: instructions.clone(),
+                    ..Default::default()
+                }],
+                instructions,
+                callees: vec![0x1, 0x2],
+                ..Default::default()
+            }
+        };
+        let a = make(0x1000, &["_memcpy", "_malloc"]);
+        let same_imports = make(0x2000, &["_memcpy", "_malloc"]);
+        let diff_imports = make(0x3000, &["_printf", "_exit"]);
+        let (sim_same, det_same) = DiffAlgorithms::compute_match_details(&a, &same_imports);
+        let (sim_diff, det_diff) = DiffAlgorithms::compute_match_details(&a, &diff_imports);
+        assert!(det_same.call_similarity > det_diff.call_similarity);
+        assert!(sim_same > sim_diff);
+    }
+
+    #[test]
+    fn structural_phase_rejects_zero_instruction_overlap() {
+        // Two 3-block diamond CFGs with completely disjoint instruction sets
+        // (e.g. x86-64 vs ARM64) share a WL CFG hash but must not be paired by
+        // Structural matching.
+        let diamond = |addr: u64, mnemonics: [&str; 3]| {
+            let blocks: Vec<BasicBlockInfo> = (0..3)
+                .map(|i| {
+                    let baddr = addr + i as u64 * 0x10;
+                    let ins = InstructionInfo {
+                        address: baddr,
+                        mnemonic: mnemonics[i].into(),
+                        operands: vec!["r0".into()],
+                        length: 4,
+                        ..Default::default()
+                    };
+                    BasicBlockInfo {
+                        address: baddr,
+                        size: 4,
+                        instructions: vec![ins],
+                        edges: match i {
+                            0 => vec![addr + 0x10, addr + 0x20],
+                            1 => vec![addr + 0x20],
+                            _ => vec![],
+                        },
+                        instruction_count: 1,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            FunctionInfo {
+                name: format!("sub_{addr:x}"),
+                address: addr,
+                basic_blocks: blocks,
+                ..Default::default()
+            }
+        };
+        let mut a = vec![diamond(0x1000, ["cmp", "mov", "xor"])];
+        let mut b = vec![diamond(0x2000, ["cbz", "stp", "eor"])];
+        crate::BinaryDiffEngine::preprocess_functions(&mut a);
+        crate::BinaryDiffEngine::preprocess_functions(&mut b);
+        assert_eq!(a[0].cfg_hash, b[0].cfg_hash);
+        let matches = MatchingEngine::new().match_functions(&a, &b).unwrap();
+        assert!(
+            matches.is_empty(),
+            "unrelated bodies with matching 3-block CFG must not pair: {matches:?}"
         );
     }
 }

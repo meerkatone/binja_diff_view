@@ -138,15 +138,20 @@ evidence rather than a verdict. Similarity includes instruction order and operan
 but does not prove semantic equivalence. Confidence is a heuristic method score,
 not a calibrated probability. Ambiguous inferred pairs are capped at 50%.
 
-Match schema 26 reserves unique exact/name anchors before assigning uncertain
-pairs. A function that is the only unmatched neighbor of agreeing anchors is
-paired even when a patch has rewritten most of its body. Tentative neighborhood correspondences help rank candidates but never
-reserve endpoints or establish binding identity. Rare shared strings can nominate
-functions outside the size shortlist when their instruction bodies also overlap.
-The first comparison of a database requests each function's analysis, because
-Binary Ninja restores functions lazily and an unvisited function otherwise
-renders without symbols. Older saved extractions and match results are
-recomputed under these rules. See the
+Match schema 27 reserves unique exact/name anchors before assigning uncertain
+pairs (excluding incoming caller count from `Exact` so added call sites do not
+demote unchanged callees). Multi-pass call-graph propagation drills down from
+binding anchors and high-confidence matches, and a function that is the only
+unmatched neighbor of agreeing binding anchors is paired even when a patch has
+rewritten most of its body. `Structural` matches require non-trivial
+instruction/block overlap, preventing cross-architecture or unrelated-CFG false
+positives. Tentative neighborhood correspondences help rank candidates via
+Laplace-smoothed scoring but never reserve endpoints or establish binding
+identity. Rare shared strings and named/imported callees help retrieve and score
+candidates across builds. The first comparison of a database requests each
+function's analysis, because Binary Ninja restores functions lazily and an
+unvisited function otherwise renders without symbols. Older saved extractions
+and match results are recomputed under these rules. See the
 [matching internals](https://github.com/meerkatone/binja_diff_view/blob/main/docs/how-it-works.md) for details.
 
 An **Unmatched · review** row has a possible counterpart supported by a shared
