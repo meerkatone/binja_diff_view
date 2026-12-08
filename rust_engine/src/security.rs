@@ -974,17 +974,40 @@ mod tests {
     use crate::types::{InstructionInfo, MatchDetails, MatchType};
 
     #[test]
-    fn short_terms_do_not_match_inside_unrelated_words() {
-        assert!(!contains_any("bl\u{1f}_pthread_mutex_lock", CAPABILITY));
-        assert!(!contains_any("cpuid", IDENTITY));
-        assert!(!contains_any("path traversal", CRYPTO));
-        assert!(!contains_any("load_profile", CAPABILITY));
-        assert!(contains_any("bl\u{1f}_read", CAPABILITY));
-        assert!(contains_any("bl\u{1f}_getuid", IDENTITY));
-        assert!(contains_any("call\u{1f}chroot", IDENTITY));
-        assert!(contains_any("readfile", CAPABILITY));
-        assert!(contains_any("rsa_verify", CRYPTO));
-        assert!(contains_any("copy_record", CAPABILITY));
+    fn vocabulary_word_boundaries_and_camel_case() {
+        // Short terms must not match inside unrelated words or extensions.
+        for (text, vocab) in [
+            ("bl\u{1f}_pthread_mutex_lock", CAPABILITY),
+            ("cpuid", IDENTITY),
+            ("path traversal", CRYPTO),
+            ("load_profile", CAPABILITY),
+            ("copyright 2026", CAPABILITY),
+            ("author_name", AUTH),
+            ("AuthorName", AUTH),
+            ("sql_statement", STATE),
+            ("is_ready", CAPABILITY),
+            ("freeze_state", MEMORY),
+        ] {
+            assert!(!contains_any(text, vocab), "unexpected match for {text}");
+        }
+        // Genuine snake_case, CamelCase, and prefixed terms must match.
+        for (text, vocab) in [
+            ("bl\u{1f}_read", CAPABILITY),
+            ("bl\u{1f}_getuid", IDENTITY),
+            ("call\u{1f}chroot", IDENTITY),
+            ("readfile", CAPABILITY),
+            ("rsa_verify", CRYPTO),
+            ("copy_record", CAPABILITY),
+            ("copyright 2026", MAINTENANCE),
+            ("free_buffer", MEMORY),
+            ("SaveAdvertisedAuthTypes", AUTH),
+            ("SendRSAResponse", CRYPTO),
+            ("HandleViewerAuthenticationMessages", AUTH),
+            ("CreateFileW", CAPABILITY),
+            ("ExFreePool", MEMORY),
+        ] {
+            assert!(contains_any(text, vocab), "expected match for {text}");
+        }
     }
 
     fn function(
@@ -1044,16 +1067,32 @@ mod tests {
     }
 
     #[test]
-    fn guard_detection_recognizes_x86_conditions_not_arm_bitwise_or_unconditional_branches() {
-        for mnemonic in ["jne", "jae", "b.eq", "cbz", "test"] {
+    fn guard_and_overflow_instruction_classification() {
+        for mnemonic in [
+            "je", "jne", "jg", "jbe", "jae", "cmp", "test", "b.eq", "cbz", "cbnz",
+            "cmn", "tst", "ccmp", "csel", "cset", "cmovae", "setne", "jo", "b.vs",
+        ] {
             let mut facts = SecurityFacts::default();
             observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
-            assert_eq!(facts.guard, 2, "{mnemonic}");
+            assert_eq!(facts.guard, 2, "{mnemonic} should set guard=2");
+            assert!(
+                is_guard_instruction(&format!("{mnemonic}\u{1f}target")),
+                "{mnemonic} should be classified as a guard instruction"
+            );
         }
-        for mnemonic in ["b", "br", "bl", "blr", "bic", "bfi", "jmp"] {
+        for mnemonic in ["jo", "jno", "b.vs", "b.vc"] {
             let mut facts = SecurityFacts::default();
             observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
-            assert_eq!(facts.guard, 0, "{mnemonic}");
+            assert_eq!(facts.numeric, 2, "{mnemonic} should set numeric=2");
+        }
+        for mnemonic in ["b", "br", "bl", "blr", "bic", "bfi", "jmp", "jmpq", "jmpl", "j", "jr", "jal", "jalr"] {
+            let mut facts = SecurityFacts::default();
+            observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
+            assert_eq!(facts.guard, 0, "{mnemonic} should not set guard");
+            assert!(
+                !is_guard_instruction(&format!("{mnemonic}\u{1f}target")),
+                "{mnemonic} should not be classified as a guard instruction"
+            );
         }
     }
 
@@ -1150,7 +1189,19 @@ mod tests {
     }
 
     #[test]
-    fn build_root_path_churn_is_not_string_context() {
+    fn build_root_path_masking_and_policy_context() {
+        assert_eq!(
+            context_key("BuildRoots/4~CT03ugDqWrVC6SsR-fIDPVcgjo35Rmzwet0V3Yg/x/TemporaryDirectory.zSpBnw/a.c"),
+            "BuildRoots/<generated>/x/TemporaryDirectory.<generated>/a.c"
+        );
+        assert_eq!(
+            context_key("/nix/store/0c7f3a9d2b8e41f6a5d9c3e7b1f0a2d4-openssl-3.0/lib"),
+            "/nix/store/<generated>-openssl-3.0/lib"
+        );
+        assert_eq!(context_key("/etc/AuthV1Policy"), "/etc/AuthV1Policy");
+        assert_eq!(context_key("/opt/arm64e/x86_64/UTF8String.m"), "/opt/arm64e/x86_64/UTF8String.m");
+        assert_eq!(context_key("BuildRoots 4~CT03ugDqWrVC6SsR"), "BuildRoots 4~CT03ugDqWrVC6SsR");
+
         let path = |root: &str, temporary: &str| {
             format!(
                 "/AppleInternal/Library/BuildRoots/{root}/Library/Caches/com.apple.xbs/\
@@ -1164,53 +1215,18 @@ mod tests {
         let after = function(2, "worker", &[("ret", "")], &[&new_path]);
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
-        assert!(
-            matches[0]
-                .security
-                .evidence
-                .iter()
-                .all(|s| !s.contains("string context:")),
-            "{:?}",
-            matches[0].security.evidence
-        );
-        assert!(matches[0]
-            .security
-            .counter_evidence
-            .iter()
-            .any(|s| s == "no semantic delta evidence was extracted"));
+        assert!(matches[0].security.evidence.iter().all(|s| !s.contains("string context:")));
+        assert!(matches[0].security.counter_evidence.iter().any(|s| s == "no semantic delta evidence was extracted"));
 
-        // A different source file in the same build root is still a change.
+        // Different source file in same build root is still a change.
         let moved = new_path.replace("DaemonRPCMessageHandler.c", "AuthenticationHandler.c");
         let before = function(1, "worker", &[("ret", "")], &[&old_path]);
         let after = function(2, "worker", &[("ret", "")], &[&moved]);
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
-        assert!(matches[0]
-            .security
-            .evidence
-            .iter()
-            .any(|s| s.starts_with("added string context:")));
-    }
+        assert!(matches[0].security.evidence.iter().any(|s| s.starts_with("added string context:")));
 
-    #[test]
-    fn only_recognized_build_components_are_masked() {
-        assert_eq!(
-            context_key("BuildRoots/4~CT03ugDqWrVC6SsR-fIDPVcgjo35Rmzwet0V3Yg/x/TemporaryDirectory.zSpBnw/a.c"),
-            "BuildRoots/<generated>/x/TemporaryDirectory.<generated>/a.c"
-        );
-        assert_eq!(
-            context_key("/nix/store/0c7f3a9d2b8e41f6a5d9c3e7b1f0a2d4-openssl-3.0/lib"),
-            "/nix/store/<generated>-openssl-3.0/lib"
-        );
-        // Ordinary mixed-case, numbered names keep their security vocabulary.
-        assert_eq!(context_key("/etc/AuthV1Policy"), "/etc/AuthV1Policy");
-        assert_eq!(context_key("/opt/arm64e/x86_64/UTF8String.m"), "/opt/arm64e/x86_64/UTF8String.m");
-        // Without a path separator, nothing is masked.
-        assert_eq!(context_key("BuildRoots 4~CT03ugDqWrVC6SsR"), "BuildRoots 4~CT03ugDqWrVC6SsR");
-    }
-
-    #[test]
-    fn versioned_policy_paths_remain_security_context() {
+        // Versioned policy paths retain security context.
         let before = function(1, "worker", &[("ret", "")], &["/etc/AuthV1Policy"]);
         let after = function(2, "worker", &[("ret", "")], &["/etc/UserV2Policy"]);
         let mut matches = vec![changed(&before, &after)];
@@ -1250,28 +1266,19 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_only_delta_is_not_promoted() {
+    fn maintenance_and_wpp_trace_handling() {
+        // Maintenance-only delta is not promoted.
         let before = function(1, "worker", &[("mov", "x0")], &[]);
-        let after = function(
-            2,
-            "worker",
-            &[("mov", "x0"), ("bl", "logger")],
-            &["debug logging metric"],
-        );
+        let after = function(2, "worker", &[("mov", "x0"), ("bl", "logger")], &["debug logging metric"]);
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
         assert_eq!(matches[0].security.state, SecurityRelevanceState::Unknown);
-    }
 
-    #[test]
-    fn generated_wpp_trace_guid_churn_does_not_veto_security_evidence() {
+        // Generated WPP trace GUID churn does not veto security evidence.
         let before = function(
             1,
             "Dot11Translate80211ToEthernetNdisPacket",
-            &[
-                ("mov", "x0"),
-                ("lea", "WPP_d606735c9a8dbdba9f6da3deef1e980d_Traceguids"),
-            ],
+            &[("mov", "x0"), ("lea", "WPP_d606735c9a8dbdba9f6da3deef1e980d_Traceguids")],
             &[],
         );
         let after = function(
@@ -1286,37 +1293,16 @@ mod tests {
         );
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
-
         assert_eq!(matches[0].security.state, SecurityRelevanceState::Possible);
-        assert!(!matches[0]
-            .security
-            .evidence
-            .iter()
-            .any(|value| value.ends_with("maintenance-only vocabulary")));
-        assert!(!matches[0]
-            .security
-            .counter_evidence
-            .iter()
-            .any(|value| value.contains("maintenance")));
-    }
+        assert!(!matches[0].security.evidence.iter().any(|v| v.ends_with("maintenance-only vocabulary")));
+        assert!(!matches[0].security.counter_evidence.iter().any(|v| v.contains("maintenance")));
 
-    #[test]
-    fn ordinary_trace_delta_still_counts_as_maintenance() {
+        // Ordinary trace delta still counts as maintenance.
         let before = function(1, "worker", &[("mov", "x0")], &[]);
-        let after = function(
-            2,
-            "worker",
-            &[("mov", "x0"), ("bl", "TraceSecurityState")],
-            &[],
-        );
+        let after = function(2, "worker", &[("mov", "x0"), ("bl", "TraceSecurityState")], &[]);
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
-
-        assert!(matches[0]
-            .security
-            .evidence
-            .iter()
-            .any(|value| value.ends_with("maintenance-only vocabulary")));
+        assert!(matches[0].security.evidence.iter().any(|v| v.ends_with("maintenance-only vocabulary")));
     }
 
     #[test]
@@ -1393,36 +1379,6 @@ mod tests {
     }
 
     #[test]
-    fn unconditional_jumps_and_calls_are_not_guard_instructions() {
-        for mnemonic in ["jmp", "jmpq", "jmpl", "j", "jr", "jal", "jalr"] {
-            assert!(
-                !is_guard_instruction(&format!("{mnemonic}\u{1f}target")),
-                "{mnemonic} should not be classified as a guard instruction"
-            );
-        }
-        for mnemonic in ["je", "jne", "jg", "jbe", "cmp", "test", "cbz", "cbnz", "b.eq"] {
-            assert!(
-                is_guard_instruction(&format!("{mnemonic}\u{1f}target")),
-                "{mnemonic} should be classified as a guard instruction"
-            );
-        }
-    }
-
-    #[test]
-    fn arm64_and_x86_branchless_and_overflow_guards_are_recognized() {
-        for mnemonic in ["cmn", "tst", "ccmp", "csel", "cset", "cmovae", "setne", "jo", "b.vs"] {
-            let mut facts = SecurityFacts::default();
-            observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
-            assert_eq!(facts.guard, 2, "{mnemonic} should set guard=2");
-        }
-        for mnemonic in ["jo", "jno", "b.vs", "b.vc"] {
-            let mut facts = SecurityFacts::default();
-            observe_instruction(&mut facts, &mut BTreeSet::new(), mnemonic);
-            assert_eq!(facts.numeric, 2, "{mnemonic} should set numeric=2");
-        }
-    }
-
-    #[test]
     fn bounds_check_on_existing_memcpy_is_strong_without_strings() {
         let mut before = function(1, "sub_1000", &[("bl", "___memcpy_chk"), ("ret", "")], &[]);
         before.instructions[0].operand_types = vec![67];
@@ -1472,24 +1428,6 @@ mod tests {
         richer.external_input = 2;
         let (_, richer_score) = score(&richer, &richer, true);
         assert!(richer_score >= propagated);
-    }
-
-    #[test]
-    fn false_word_extensions_do_not_trigger_security_or_capability() {
-        assert!(!contains_any("copyright 2026", CAPABILITY));
-        assert!(contains_any("copyright 2026", MAINTENANCE));
-        assert!(!contains_any("author_name", AUTH));
-        assert!(!contains_any("sql_statement", STATE));
-        assert!(!contains_any("is_ready", CAPABILITY));
-        assert!(!contains_any("freeze_state", MEMORY));
-        assert!(contains_any("free_buffer", MEMORY));
-        // CamelCase boundaries must still match security vocabulary.
-        assert!(contains_any("SaveAdvertisedAuthTypes", AUTH));
-        assert!(contains_any("SendRSAResponse", CRYPTO));
-        assert!(contains_any("HandleViewerAuthenticationMessages", AUTH));
-        assert!(contains_any("CreateFileW", CAPABILITY));
-        assert!(contains_any("ExFreePool", MEMORY));
-        assert!(!contains_any("AuthorName", AUTH));
     }
 
     #[test]

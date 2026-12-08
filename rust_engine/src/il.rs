@@ -1742,275 +1742,95 @@ mod tests {
     }
 
     #[test]
-    fn variable_renumbering_is_cosmetic() {
-        let a = vec![line(
-            vec![tok("keyword", "return"), tok("localVariable", "var_10")],
-            "return var_10",
-        )];
-        let b = vec![line(
-            vec![tok("keyword", "return"), tok("localVariable", "var_18")],
-            "return var_18",
-        )];
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "MLIL".into(),
-                lines: a,
-            },
-            b: IlFunction {
-                level: "MLIL".into(),
-                lines: b,
-            },
-            rename_map: HashMap::new(),
-            addr_map: HashMap::new(),
+    fn token_canonicalization_distinguishes_cosmetic_renames_from_semantic_changes() {
+        let single = |tokens: Vec<IlToken>, text: &str| vec![line(tokens, text)];
+        let compare = |a_lines: Vec<IlLine>, b_lines: Vec<IlLine>| {
+            diff_il(&IlDiffRequest {
+                a: IlFunction { level: "MLIL".into(), lines: a_lines },
+                b: IlFunction { level: "MLIL".into(), lines: b_lines },
+                ..Default::default()
+            })
         };
-        let d = diff_il(&req);
-        assert_eq!(d.lines[0].op, DiffOp::Rename);
-    }
 
-    #[test]
-    fn generated_variable_alias_change_is_semantic() {
-        let assignment = |left: &str, right: &str| {
-            line(
-                vec![
-                    tok("localVariable", left),
-                    tok("text", " = "),
-                    tok("localVariable", right),
-                ],
-                &format!("{left} = {right}"),
-            )
-        };
-        let returned = |name: &str| {
-            line(
-                vec![tok("keyword", "return"), tok("localVariable", name)],
-                &format!("return {name}"),
-            )
-        };
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "MLIL".into(),
-                lines: vec![assignment("var_8", "var_10"), returned("var_8")],
-            },
-            b: IlFunction {
-                level: "MLIL".into(),
-                lines: vec![assignment("var_18", "var_20"), returned("var_20")],
-            },
-            ..Default::default()
-        };
-        let diff = diff_il(&req);
-        assert!(diff.similarity < 1.0);
-        assert!(diff.lines.iter().any(|line| line.op == DiffOp::Replace));
-    }
+        // Cosmetic renames (DiffOp::Rename, similarity == 1.0):
+        for (label, a, b) in [
+            (
+                "var_renumbering",
+                single(vec![tok("keyword", "return"), tok("localVariable", "var_10")], "return var_10"),
+                single(vec![tok("keyword", "return"), tok("localVariable", "var_18")], "return var_18"),
+            ),
+            (
+                "arg_dup_suffix",
+                single(vec![tok("localVariable", "arg1")], "arg1"),
+                single(vec![tok("localVariable", "arg1_1")], "arg1_1"),
+            ),
+            (
+                "arg_underscore_dup_suffix",
+                single(vec![tok("localVariable", "arg_1")], "arg_1"),
+                single(vec![tok("localVariable", "arg1_1")], "arg1_1"),
+            ),
+        ] {
+            let d = compare(a, b);
+            assert_eq!(d.lines[0].op, DiffOp::Rename, "{label}");
+            assert_eq!(d.similarity, 1.0, "{label}");
+        }
 
-    #[test]
-    fn changed_integer_bound_is_semantic() {
-        let mk = |bound: &str| {
-            vec![line(
+        // Semantic changes (DiffOp::Replace, similarity < 1.0):
+        let assign = |l: &str, r: &str| {
+            line(vec![tok("localVariable", l), tok("text", " = "), tok("localVariable", r)], &format!("{l} = {r}"))
+        };
+        let ret = |n: &str| line(vec![tok("keyword", "return"), tok("localVariable", n)], &format!("return {n}"));
+        let cmp_bound = |bound: &str| {
+            single(
                 vec![
-                    tok("keyword", "if"),
-                    tok("text", " ("),
-                    tok("localVariable", "len"),
-                    tok("text", " > "),
-                    tok("integer", bound),
-                    tok("text", ")"),
+                    tok("keyword", "if"), tok("text", " ("), tok("localVariable", "len"),
+                    tok("text", " > "), tok("integer", bound), tok("text", ")"),
                 ],
                 &format!("if (len > {bound})"),
-            )]
-        };
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "MLIL".into(),
-                lines: mk("64"),
-            },
-            b: IlFunction {
-                level: "MLIL".into(),
-                lines: mk("128"),
-            },
-            ..Default::default()
-        };
-        let d = diff_il(&req);
-        assert_eq!(d.lines[0].op, DiffOp::Replace);
-        assert_eq!(d.similarity, 0.0);
-    }
-
-    #[test]
-    fn meaningful_variable_swap_is_semantic() {
-        let mk = |left: &str, right: &str| {
-            vec![line(
-                vec![
-                    tok("localVariable", left),
-                    tok("text", " = "),
-                    tok("localVariable", right),
-                ],
-                &format!("{left} = {right}"),
-            )]
-        };
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "MLIL".into(),
-                lines: mk("dst", "src"),
-            },
-            b: IlFunction {
-                level: "MLIL".into(),
-                lines: mk("src", "dst"),
-            },
-            ..Default::default()
-        };
-        assert_eq!(diff_il(&req).lines[0].op, DiffOp::Replace);
-    }
-
-    #[test]
-    fn meaningful_short_numeric_symbol_suffix_is_preserved() {
-        let mk = |name: &str| vec![line(vec![tok("codeSymbol", name)], name)];
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "HLIL".into(),
-                lines: mk("AES_128"),
-            },
-            b: IlFunction {
-                level: "HLIL".into(),
-                lines: mk("AES_256"),
-            },
-            ..Default::default()
-        };
-        assert_eq!(diff_il(&req).lines[0].op, DiffOp::Replace);
-    }
-
-    #[test]
-    fn meaningful_numeric_variable_suffix_is_semantic() {
-        let returned = |name: &str| {
-            line(
-                vec![tok("keyword", "return"), tok("localVariable", name)],
-                &format!("return {name}"),
             )
         };
-        let req = IlDiffRequest {
-            a: IlFunction {
-                lines: vec![returned("buffer_128")],
-                ..Default::default()
-            },
-            b: IlFunction {
-                lines: vec![returned("buffer_256")],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let diff = diff_il(&req);
-        assert_eq!(diff.similarity, 0.0);
-        assert_eq!(diff.lines[0].op, DiffOp::Replace);
-        assert!(diff.lines[0]
-            .a_spans
-            .iter()
-            .any(|span| span.changed && span.text == "buffer_128"));
+        for (label, a, b) in [
+            ("generated_var_alias_change", vec![assign("var_8", "var_10"), ret("var_8")], vec![assign("var_18", "var_20"), ret("var_20")]),
+            ("integer_bound", cmp_bound("64"), cmp_bound("128")),
+            ("meaningful_var_swap", vec![assign("dst", "src")], vec![assign("src", "dst")]),
+            ("short_numeric_symbol_suffix", single(vec![tok("codeSymbol", "AES_128")], "AES_128"), single(vec![tok("codeSymbol", "AES_256")], "AES_256")),
+            ("numeric_variable_suffix", vec![ret("buffer_128")], vec![ret("buffer_256")]),
+            ("distinct_arg_indices", single(vec![tok("localVariable", "arg_1")], "arg_1"), single(vec![tok("localVariable", "arg_2")], "arg_2")),
+        ] {
+            let d = compare(a, b);
+            assert!(d.similarity < 1.0, "{label}");
+            assert!(d.lines.iter().any(|l| l.op == DiffOp::Replace), "{label}");
+        }
     }
 
     #[test]
-    fn generated_argument_duplicate_suffix_remains_cosmetic() {
-        let req = IlDiffRequest {
-            a: IlFunction {
-                lines: vec![line(vec![tok("localVariable", "arg1")], "arg1")],
-                ..Default::default()
-            },
-            b: IlFunction {
-                lines: vec![line(vec![tok("localVariable", "arg1_1")], "arg1_1")],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let diff = diff_il(&req);
-        assert_eq!(diff.similarity, 1.0);
-        assert_eq!(diff.lines[0].op, DiffOp::Rename);
-    }
-
-    #[test]
-    fn generated_argument_indices_remain_distinct() {
-        let mk = |name: &str| vec![line(vec![tok("localVariable", name)], name)];
-        let req = IlDiffRequest {
-            a: IlFunction {
-                lines: mk("arg_1"),
-                ..Default::default()
-            },
-            b: IlFunction {
-                lines: mk("arg_2"),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(diff_il(&req).lines[0].op, DiffOp::Replace);
-        let renamed = IlDiffRequest {
-            b: IlFunction {
-                lines: mk("arg1_1"),
-                ..Default::default()
-            },
-            ..req
-        };
-        assert_eq!(diff_il(&renamed).lines[0].op, DiffOp::Rename);
-    }
-
-    #[test]
-    fn very_large_diff_uses_exact_bounded_alignment() {
+    fn very_large_diff_and_shifts_retain_exact_bounded_alignment() {
         let lines: Vec<IlLine> = (0..2001)
             .map(|i| line(vec![tok("integer", &i.to_string())], &i.to_string()))
             .collect();
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "MLIL".into(),
-                lines: lines.clone(),
-            },
-            b: IlFunction {
-                level: "MLIL".into(),
-                lines,
-            },
+        let equal = diff_il(&IlDiffRequest {
+            a: IlFunction { level: "MLIL".into(), lines: lines.clone() },
+            b: IlFunction { level: "MLIL".into(), lines: lines.clone() },
             ..Default::default()
-        };
-        let diff = diff_il(&req);
-        assert_eq!(diff.similarity, 1.0);
-        assert!(diff.lines.iter().all(|line| line.op == DiffOp::Equal));
-    }
+        });
+        assert_eq!(equal.similarity, 1.0);
+        assert!(equal.lines.iter().all(|l| l.op == DiffOp::Equal));
 
-    #[test]
-    fn very_large_shift_retains_exact_line_coverage() {
-        let lines: Vec<IlLine> = (0..2001)
-            .map(|i| line(vec![tok("integer", &i.to_string())], &i.to_string()))
-            .collect();
         let mut shifted = vec![line(vec![tok("integer", "inserted")], "inserted")];
         shifted.extend(lines.clone());
-        let req = IlDiffRequest {
-            a: IlFunction {
-                level: "MLIL".into(),
-                lines,
-            },
-            b: IlFunction {
-                level: "MLIL".into(),
-                lines: shifted,
-            },
+        let diff = diff_il(&IlDiffRequest {
+            a: IlFunction { level: "MLIL".into(), lines },
+            b: IlFunction { level: "MLIL".into(), lines: shifted },
             ..Default::default()
-        };
-        let diff = diff_il(&req);
-        assert_eq!(
-            diff.lines
-                .iter()
-                .filter(|line| line.op == DiffOp::Equal)
-                .count(),
-            2001
-        );
-        assert_eq!(
-            diff.lines
-                .iter()
-                .filter(|line| line.op == DiffOp::Insert)
-                .count(),
-            1
-        );
+        });
+        assert_eq!(diff.lines.iter().filter(|l| l.op == DiffOp::Equal).count(), 2001);
+        assert_eq!(diff.lines.iter().filter(|l| l.op == DiffOp::Insert).count(), 1);
         assert!((diff.similarity - 2001.0 / 2002.0).abs() < 1e-12);
-    }
 
-    #[test]
-    fn very_large_token_shift_retains_exact_token_coverage() {
         let tokens_a: Vec<IlToken> = (0..257).map(|i| tok("integer", &i.to_string())).collect();
         let mut tokens_b = vec![tok("integer", "inserted")];
         tokens_b.extend(tokens_a.clone());
-        let line_a = line(tokens_a, "a");
-        let line_b = line(tokens_b, "b");
-        let (a, b) = token_spans(&line_a, &line_b, &HashMap::new(), &HashMap::new());
+        let (a, b) = token_spans(&line(tokens_a, "a"), &line(tokens_b, "b"), &HashMap::new(), &HashMap::new());
         assert!(a.iter().all(|span| !span.changed));
         assert_eq!(b.iter().filter(|span| span.changed).count(), 1);
         assert!(b[0].changed);

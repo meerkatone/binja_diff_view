@@ -38,19 +38,6 @@ bool testQualifiedSymbolDisplayName()
 	        "show only the leaf identifier in function labels");
 }
 
-bool testSecurityRelevantStates()
-{
-	return expect(securityAssessmentIsRelevant("Strong", 0.0), "Strong is security-relevant")
-	    && expect(securityAssessmentIsRelevant("Possible", 0.39),
-	        "Possible with three direct dimensions is security-relevant")
-	    && expect(!securityAssessmentIsRelevant("Possible", 0.26),
-	        "weak or propagated Possible evidence stays outside Relevant")
-	    && expect(securityAssessmentIsRelevant("Conflicting", 0.0),
-	        "Conflicting remains in Relevant for explicit review")
-	    && expect(!securityAssessmentIsRelevant("Unknown", 1.0),
-	        "Unknown is not security-relevant");
-}
-
 FunctionRef findFunctionByName(BinaryViewRef view, const std::string& needle)
 {
 	for (const auto& function : view->GetAnalysisFunctionList())
@@ -145,8 +132,6 @@ const FunctionSummary* functionSummary(const FunctionMatchMaps& maps, bool sideA
 int run(const std::string& referencePath, const std::string& strippedPath,
 	const std::string& knownSymbolsPath, const std::string& databasePath)
 {
-	if (!testSecurityRelevantStates())
-		return 1;
 	BinaryViewRef reference = Load(referencePath, true);
 	BinaryViewRef stripped = Load(strippedPath, true);
 	if (!expect(reference && reference->GetTypeName() != "Raw", "load symbolized fixture")

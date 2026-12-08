@@ -1262,154 +1262,48 @@ mod tests {
     }
 
     #[test]
-    fn generated_name_does_not_penalize_symbolized_body_match() {
-        let stripped = one_instruction_function("sub_1000", 0x1000);
-        let symbolized = one_instruction_function("parse_header", 0x2000);
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&stripped, &symbolized);
-        assert!((similarity - 1.0).abs() < 1e-9);
-        assert!(details.name_similarity < 1.0);
-    }
+    fn body_similarity_normalization_and_patch_evidence_cases() {
+        // Renames (generated or meaningful) do not reduce body similarity.
+        for (name_a, name_b) in [("sub_1000", "parse_header"), ("parse_header", "write_footer")] {
+            let a = one_instruction_function(name_a, 0x1000);
+            let b = one_instruction_function(name_b, 0x2000);
+            let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
+            assert!((similarity - 1.0).abs() < 1e-9, "{name_a} vs {name_b}");
+            assert!(details.name_similarity < 1.0);
+        }
 
-    #[test]
-    fn meaningful_rename_does_not_reduce_body_similarity() {
-        let a = one_instruction_function("parse_header", 0x1000);
-        let b = one_instruction_function("write_footer", 0x2000);
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!((similarity - 1.0).abs() < 1e-9);
-        assert!(details.name_similarity < 1.0);
-    }
-
-    #[test]
-    fn operand_change_reduces_body_similarity() {
-        let mut a = one_instruction_function("sub_1000", 0x1000);
-        let mut b = one_instruction_function("sub_2000", 0x2000);
-        a.instructions[0].mnemonic = "cmp".into();
-        b.instructions[0].mnemonic = "cmp".into();
-        a.instructions[0].operands = vec!["eax".into(), "1".into()];
-        b.instructions[0].operands = vec!["eax".into(), "2".into()];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!(similarity < 1.0);
-        assert_eq!(details.instruction_similarity, 0.0);
-    }
-
-    #[test]
-    fn relocated_large_address_does_not_reduce_body_similarity() {
-        let mut a = one_instruction_function("sub_1000", 0x1000);
-        let mut b = one_instruction_function("sub_2000", 0x2000);
-        a.instructions[0].mnemonic = "call".into();
-        b.instructions[0].mnemonic = "call".into();
-        a.instructions[0].operands = vec!["0x140001000".into()];
-        b.instructions[0].operands = vec!["0x180002000".into()];
-        a.instructions[0].operand_types = vec![5];
-        b.instructions[0].operand_types = vec![5];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, _) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!((similarity - 1.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn relocated_generated_data_symbol_does_not_reduce_body_similarity() {
-        let mut a = one_instruction_function("read_flag", 0x1000);
-        let mut b = one_instruction_function("read_flag", 0x2000);
-        a.instructions[0].mnemonic = "mov".into();
-        b.instructions[0].mnemonic = "mov".into();
-        a.instructions[0].operands = vec!["eax".into(), "data_140001000".into()];
-        b.instructions[0].operands = vec!["eax".into(), "data_180002000".into()];
-        a.instructions[0].operand_types = vec![3, 65];
-        b.instructions[0].operand_types = vec![3, 65];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!((similarity - 1.0).abs() < 1e-9);
-        assert_eq!(details.instruction_similarity, 1.0);
-    }
-
-    #[test]
-    fn relocated_generated_code_symbol_does_not_reduce_body_similarity() {
-        let mut a = one_instruction_function("dispatch", 0x1000);
-        let mut b = one_instruction_function("dispatch", 0x2000);
-        a.instructions[0].mnemonic = "call".into();
-        b.instructions[0].mnemonic = "call".into();
-        a.instructions[0].operands = vec!["sub_140001000".into()];
-        b.instructions[0].operands = vec!["sub_180002000".into()];
-        a.instructions[0].operand_types = vec![64];
-        b.instructions[0].operand_types = vec![64];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!((similarity - 1.0).abs() < 1e-9);
-        assert_eq!(details.instruction_similarity, 1.0);
-    }
-
-    #[test]
-    fn meaningful_symbol_change_remains_patch_evidence() {
-        let mut a = one_instruction_function("dispatch", 0x1000);
-        let mut b = one_instruction_function("dispatch", 0x2000);
-        a.instructions[0].mnemonic = "call".into();
-        b.instructions[0].mnemonic = "call".into();
-        a.instructions[0].operands = vec!["memcpy".into()];
-        b.instructions[0].operands = vec!["memmove".into()];
-        a.instructions[0].operand_types = vec![64];
-        b.instructions[0].operand_types = vec![64];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!(similarity < 1.0);
-        assert_eq!(details.instruction_similarity, 0.0);
-    }
-
-    #[test]
-    fn meaningful_data_symbol_change_remains_patch_evidence() {
-        let mut a = one_instruction_function("read_table", 0x1000);
-        let mut b = one_instruction_function("read_table", 0x2000);
-        a.instructions[0].mnemonic = "mov".into();
-        b.instructions[0].mnemonic = "mov".into();
-        a.instructions[0].operands = vec!["data_buffer".into()];
-        b.instructions[0].operands = vec!["data_limit".into()];
-        a.instructions[0].operand_types = vec![65];
-        b.instructions[0].operand_types = vec![65];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!(similarity < 1.0);
-        assert_eq!(details.instruction_similarity, 0.0);
-    }
-
-    #[test]
-    fn generated_looking_user_symbol_without_known_prefix_remains_patch_evidence() {
-        let mut a = one_instruction_function("read_table", 0x1000);
-        let mut b = one_instruction_function("read_table", 0x2000);
-        a.instructions[0].mnemonic = "mov".into();
-        b.instructions[0].mnemonic = "mov".into();
-        a.instructions[0].operands = vec!["database_deadbeef".into()];
-        b.instructions[0].operands = vec!["database_cafebabe".into()];
-        a.instructions[0].operand_types = vec![65];
-        b.instructions[0].operand_types = vec![65];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!(similarity < 1.0);
-        assert_eq!(details.instruction_similarity, 0.0);
-    }
-
-    #[test]
-    fn changed_large_integer_remains_patch_evidence() {
-        let mut a = one_instruction_function("sub_1000", 0x1000);
-        let mut b = one_instruction_function("sub_2000", 0x2000);
-        a.instructions[0].mnemonic = "cmp".into();
-        b.instructions[0].mnemonic = "cmp".into();
-        a.instructions[0].operands = vec!["eax".into(), "0x10000".into()];
-        b.instructions[0].operands = vec!["eax".into(), "0x20000".into()];
-        a.instructions[0].operand_types = vec![3, 4];
-        b.instructions[0].operand_types = vec![3, 4];
-        a.basic_blocks[0].instructions = a.instructions.clone();
-        b.basic_blocks[0].instructions = b.instructions.clone();
-        let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
-        assert!(similarity < 1.0);
-        assert_eq!(details.instruction_similarity, 0.0);
+        // Single-instruction operand normalization: relocations match (1.0),
+        // while meaningful symbol/integer/operand changes remain patch evidence (< 1.0).
+        let cases: &[(&str, &str, &[&str], &[&str], &[u8], bool)] = &[
+            ("operand_change", "cmp", &["eax", "1"], &["eax", "2"], &[], false),
+            ("relocated_large_address", "call", &["0x140001000"], &["0x180002000"], &[5], true),
+            ("relocated_generated_data", "mov", &["eax", "data_140001000"], &["eax", "data_180002000"], &[3, 65], true),
+            ("relocated_generated_code", "call", &["sub_140001000"], &["sub_180002000"], &[64], true),
+            ("meaningful_code_symbol", "call", &["memcpy"], &["memmove"], &[64], false),
+            ("meaningful_data_symbol", "mov", &["data_buffer"], &["data_limit"], &[65], false),
+            ("generated_looking_user_symbol", "mov", &["database_deadbeef"], &["database_cafebabe"], &[65], false),
+            ("changed_large_integer", "cmp", &["eax", "0x10000"], &["eax", "0x20000"], &[3, 4], false),
+        ];
+        for &(label, mnemonic, ops_a, ops_b, types, expect_equal) in cases {
+            let mut a = one_instruction_function("fn_a", 0x1000);
+            let mut b = one_instruction_function("fn_a", 0x2000);
+            a.instructions[0].mnemonic = mnemonic.into();
+            b.instructions[0].mnemonic = mnemonic.into();
+            a.instructions[0].operands = ops_a.iter().map(|s| (*s).into()).collect();
+            b.instructions[0].operands = ops_b.iter().map(|s| (*s).into()).collect();
+            a.instructions[0].operand_types = types.to_vec();
+            b.instructions[0].operand_types = types.to_vec();
+            a.basic_blocks[0].instructions = a.instructions.clone();
+            b.basic_blocks[0].instructions = b.instructions.clone();
+            let (similarity, details) = DiffAlgorithms::compute_match_details(&a, &b);
+            if expect_equal {
+                assert!((similarity - 1.0).abs() < 1e-9, "{label}");
+                assert_eq!(details.instruction_similarity, 1.0, "{label}");
+            } else {
+                assert!(similarity < 1.0, "{label}");
+                assert_eq!(details.instruction_similarity, 0.0, "{label}");
+            }
+        }
     }
 
     #[test]
