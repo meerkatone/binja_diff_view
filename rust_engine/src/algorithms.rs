@@ -1274,7 +1274,8 @@ mod tests {
 
         // Single-instruction operand normalization: relocations match (1.0),
         // while meaningful symbol/integer/operand changes remain patch evidence (< 1.0).
-        let cases: &[(&str, &str, &[&str], &[&str], &[u8], bool)] = &[
+        type OperandCase<'a> = (&'a str, &'a str, &'a [&'a str], &'a [&'a str], &'a [u8], bool);
+        let cases: &[OperandCase<'_>] = &[
             ("operand_change", "cmp", &["eax", "1"], &["eax", "2"], &[], false),
             ("relocated_large_address", "call", &["0x140001000"], &["0x180002000"], &[5], true),
             ("relocated_generated_data", "mov", &["eax", "data_140001000"], &["eax", "data_180002000"], &[3, 65], true),

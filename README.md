@@ -16,11 +16,12 @@ Binja Diff View is a native C++ UI plugin with a bundled Rust matching engine.
 It is intended for a **view-only community catalog listing**, with manual
 installation from [GitHub releases](https://github.com/meerkatone/binja_diff_view/releases).
 
-The **v0.1.13 macOS Apple Silicon** package was built for **Binary Ninja
-6.1.11278 development**, **core ABI 198**, **UI ABI 23**, and **Qt 6.11.1**.
-See the [v0.1.13 release notes](docs/releases/v0.1.13.md) for validation details.
-The [v0.1.12 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.12)
-remains available for build 11278 with core ABI 198 and UI ABI 23.
+The **v0.1.14 macOS Apple Silicon** package was built for **Binary Ninja
+6.1.11332 development**, **core ABI 199**, **UI ABI 23**, and **Qt 6.11.1**.
+See the [v0.1.14 release notes](docs/releases/v0.1.14.md) for validation details.
+The [v0.1.13 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.13)
+and [v0.1.12 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.12)
+remain available for build 11278 with core ABI 198 and UI ABI 23.
 The [v0.1.11 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.11)
 remains available for build 11251 with core ABI 195 and UI ABI 22.
 The [v0.1.10 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.10)
@@ -43,7 +44,7 @@ minimum build number does not guarantee that a prebuilt library works with
 every newer build; the native core ABI, UI ABI, and Qt version must match.
 
 1. Download the macOS ARM64 archive and `SHA256SUMS.txt` from the
-   [v0.1.13 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.13).
+   [v0.1.14 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.14).
 2. In the download directory, check its checksum:
 
    ```sh
@@ -342,7 +343,7 @@ For community catalog submission and release checks, see
 
 Authenticated ARM64 calls (`blraa`, `blrab`, `blraaz`, `blrabz`) participate in
 call recognition alongside `bl` and `blr`. Authenticated branches and returns
-remain distinct. The engine regression suite (132 Rust tests) and all 14 CTest
+remain distinct. The engine regression suite (117 Rust tests) and all 14 CTest
 unit targets pass.
 
 Names and token text that are not valid UTF-8 are shown and stored with the
