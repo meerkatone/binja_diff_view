@@ -252,7 +252,7 @@ mod tests {
             .find(|matched| matched.function_b.address == 0x1000005ac)
             .unwrap();
         assert!(fixed.security.evidence.iter().any(|item| {
-            item == "added guard in a function with an existing memory operation"
+            item == "added guard dominating an existing memory operation"
         }));
         assert_eq!(wrapper.details.neighbor_contradictions, 0);
         assert!(forward.review_suggestions.is_empty());

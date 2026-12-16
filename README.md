@@ -16,9 +16,11 @@ Binja Diff View is a native C++ UI plugin with a bundled Rust matching engine.
 It is intended for a **view-only community catalog listing**, with manual
 installation from [GitHub releases](https://github.com/meerkatone/binja_diff_view/releases).
 
-The **v0.1.15 macOS Apple Silicon** package was built for **Binary Ninja
+The **v0.1.16 macOS Apple Silicon** package was built for **Binary Ninja
 6.1.11338 development**, **core ABI 199**, **UI ABI 23**, and **Qt 6.11.1**.
-See the [v0.1.15 release notes](docs/releases/v0.1.15.md) for validation details.
+See the [v0.1.16 release notes](docs/releases/v0.1.16.md) for validation details.
+The [v0.1.15 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.15)
+remains available for build 11338 with match schema 28.
 The [v0.1.14 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.14)
 remains available for build 11332 with core ABI 199 and UI ABI 23.
 The [v0.1.13 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.13)
@@ -46,7 +48,7 @@ minimum build number does not guarantee that a prebuilt library works with
 every newer build; the native core ABI, UI ABI, and Qt version must match.
 
 1. Download the macOS ARM64 archive and `SHA256SUMS.txt` from the
-   [v0.1.15 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.15).
+   [v0.1.16 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.16).
 2. In the download directory, check its checksum:
 
    ```sh
@@ -143,14 +145,15 @@ evidence rather than a verdict. Similarity includes instruction order and operan
 but does not prove semantic equivalence. Confidence is a heuristic method score,
 not a calibrated probability. Ambiguous inferred pairs are capped at 50%.
 
-Match schema 28 retains schema 27's unique exact/name anchor reservation
+Match schema 29 retains schema 28's unique exact/name anchor reservation
 (excluding incoming caller count from `Exact` so added call sites do not
 demote unchanged callees), multi-pass call-graph propagation, structurally-forced
-unique neighbor pairing, non-trivial `Structural` overlap, and Laplace-smoothed
-neighborhood ranking, while updating the security-triage lattice for strictly
-monotone pattern-specific propagation, signed and removed bounds checks,
-signedness conversions, inline memory-write loop sinks, direct-guard plus
-auth-state string deltas, and preserving `Strong` results under logging churn.
+unique neighbor pairing, non-trivial `Structural` overlap, Laplace-smoothed
+neighborhood ranking, and monotone security-triage lattice, while adding
+CFG dominator-checked guards (Cooper–Harvey–Kennedy dominators over basic
+blocks) and lightweight disassembly block/edge diffing to filter out post-sink
+checks and detect reordered dominating guards and retargeted conditional
+branches guarding memory operations.
 The first comparison of a database requests each
 function's analysis, because Binary Ninja restores functions lazily and an
 unvisited function otherwise renders without symbols. Older saved extractions

@@ -573,6 +573,15 @@ on. The result is `Unknown`, `Possible`, `Strong`, or `Conflicting`:
   guard paired with newly added/removed auth-protocol-state strings across
   three independent dimensions, while string-only changes and unchanged
   function names with a lone guard remain excluded).
+- **CFG dominator-checked guards & block/edge diffing (match schema 29):**
+  When a function carries complete basic-block CFGs, the security lattice
+  computes iterative Cooper–Harvey–Kennedy dominators and runs a lightweight
+  disassembly block matcher across changed functions. Added/removed bounds
+  checks and guards only join memory-boundary evidence when they dominate or
+  can reach a memory sink (filtering out unrelated post-sink checks). It also
+  detects zero-multiset-delta structural fixes: reordered guards whose
+  dominance over a matched memory sink flips, and conditional branches
+  retargeted to an error/exit path around a sink or away from a sink.
 - Ambiguous non-binding pairs are capped at `Possible`.
 - **Security: relevant** shows every `Strong` and `Conflicting` row, plus
   `Possible` rows with a direct score of at least 0.39, or a direct score of at
@@ -581,7 +590,7 @@ on. The result is `Unknown`, `Possible`, `Strong`, or `Conflicting`:
 - Byte-size filters are independent of security scores, so low-scoring
   structural changes remain reachable.
 
-Patch signatures (signature schema 18, paired with match schema 28) record
+Patch signatures (signature schema 18, paired with match schema 29) record
 whole-block insertions and deletions as semantic lines and treat a confirmed
 absent anchor block as evaluated zero-similarity evidence. They prefer HLIL
 over MLIL, retain line addresses for navigation, and score patch blocks by

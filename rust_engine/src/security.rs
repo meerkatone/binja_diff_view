@@ -15,9 +15,10 @@ use crate::types::{
     SecurityRelevanceState,
 };
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::hash::{Hash, Hasher};
 
 pub struct DiffSecurityAssessments {
     pub added: FxHashMap<u64, SecurityAssessment>,
@@ -852,30 +853,75 @@ fn is_non_stack_memory_store(instruction: &crate::InstructionInfo) -> bool {
     false
 }
 
-/// Detect functions containing a CFG loop that performs non-stack memory
-/// writes (e.g., inline `memcpy`, pixel blenders, or codec/parser write loops
-/// that have no named `memcpy`/`malloc` call).
-fn has_inline_memory_write_loop(function: &FunctionInfo) -> bool {
-    let n = function.basic_blocks.len();
-    if n == 0 {
-        return false;
+const MAX_CFG_ANALYSIS_BLOCKS: usize = 2000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum GuardSinkRelation {
+    #[default]
+    None,
+    Gates,
+    Dominates,
+}
+
+impl GuardSinkRelation {
+    fn join(self, other: Self) -> Self {
+        self.max(other)
     }
-    let addr_to_idx: FxHashMap<u64, usize> = function
-        .basic_blocks
-        .iter()
-        .enumerate()
-        .map(|(i, bb)| (bb.address, i))
-        .collect();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut in_loop = vec![false; n];
-    for (i, bb) in function.basic_blocks.iter().enumerate() {
-        for &target in &bb.edges {
-            if let Some(&j) = addr_to_idx.get(&target) {
-                if j == i {
-                    in_loop[i] = true;
-                }
-                adj[i].push(j);
+}
+
+struct FunctionCfg {
+    entry: usize,
+    succs: Vec<Vec<usize>>,
+    preds: Vec<Vec<usize>>,
+    rpo_num: Vec<usize>,
+    idom: Vec<usize>,
+    in_loop: Vec<bool>,
+    block_keys: Vec<Vec<String>>,
+    block_hashes: Vec<u64>,
+    has_memory_sink: Vec<bool>,
+    has_guard: Vec<bool>,
+    has_bounds_branch: Vec<bool>,
+    is_exit_or_error: Vec<bool>,
+    blocks_complete: bool,
+}
+
+fn hash_block_keys(keys: &[String]) -> u64 {
+    let mut hasher = FxHasher::default();
+    keys.len().hash(&mut hasher);
+    for key in keys {
+        key.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn block_multiset_dice(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
+    for item in a {
+        *counts.entry(item.as_str()).or_default() += 1;
+    }
+    let mut overlap = 0usize;
+    for item in b {
+        if let Some(count) = counts.get_mut(item.as_str()) {
+            if *count > 0 {
+                *count -= 1;
+                overlap += 1;
             }
+        }
+    }
+    (2.0 * overlap as f64) / ((a.len() + b.len()) as f64)
+}
+
+fn compute_in_loop(n: usize, succs: &[Vec<usize>]) -> Vec<bool> {
+    let mut in_loop = vec![false; n];
+    for (i, edges) in succs.iter().enumerate() {
+        if edges.contains(&i) {
+            in_loop[i] = true;
         }
     }
     // Iterative Tarjan SCC to mark all blocks in cycles of length >= 2.
@@ -897,8 +943,8 @@ fn has_inline_memory_write_loop(function: &FunctionInfo) -> bool {
         call_stack.push((start, 0));
         while let Some((v, edge_pos)) = call_stack.last_mut() {
             let v = *v;
-            if *edge_pos < adj[v].len() {
-                let w = adj[v][*edge_pos];
+            if *edge_pos < succs[v].len() {
+                let w = succs[v][*edge_pos];
                 *edge_pos += 1;
                 if indices[w] == usize::MAX {
                     indices[w] = index_counter;
@@ -933,11 +979,554 @@ fn has_inline_memory_write_loop(function: &FunctionInfo) -> bool {
             }
         }
     }
-    function
-        .basic_blocks
+    in_loop
+}
+
+fn compute_rpo_and_idom(
+    n: usize,
+    entry: usize,
+    succs: &[Vec<usize>],
+    preds: &[Vec<usize>],
+) -> (Vec<usize>, Vec<usize>) {
+    // Iterative post-order DFS from entry to compute Reverse Post-Order.
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack = vec![(entry, 0usize)];
+    visited[entry] = true;
+    while let Some((v, edge_pos)) = stack.last_mut() {
+        let v = *v;
+        if *edge_pos < succs[v].len() {
+            let w = succs[v][*edge_pos];
+            *edge_pos += 1;
+            if !visited[w] {
+                visited[w] = true;
+                stack.push((w, 0));
+            }
+        } else {
+            stack.pop();
+            postorder.push(v);
+        }
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let mut rpo_num = vec![usize::MAX; n];
+    for (idx, &node) in rpo.iter().enumerate() {
+        rpo_num[node] = idx;
+    }
+
+    // Cooper-Harvey-Kennedy iterative dominator tree.
+    let mut idom = vec![usize::MAX; n];
+    idom[entry] = entry;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize], rpo_num: &[usize]| -> usize {
+        while a != b {
+            while rpo_num[a] > rpo_num[b] {
+                a = idom[a];
+            }
+            while rpo_num[b] > rpo_num[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in rpo.iter().skip(1) {
+            let mut new_idom = usize::MAX;
+            for &p in &preds[b] {
+                if idom[p] == usize::MAX {
+                    continue;
+                }
+                new_idom = if new_idom == usize::MAX {
+                    p
+                } else {
+                    intersect(p, new_idom, &idom, &rpo_num)
+                };
+            }
+            if new_idom != usize::MAX && idom[b] != new_idom {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    (rpo_num, idom)
+}
+
+impl FunctionCfg {
+    fn build(function: &FunctionInfo) -> Option<Self> {
+        let n = function.basic_blocks.len();
+        if n == 0 {
+            return None;
+        }
+        let addr_to_idx: FxHashMap<u64, usize> = function
+            .basic_blocks
+            .iter()
+            .enumerate()
+            .map(|(i, bb)| (bb.address, i))
+            .collect();
+        let entry = addr_to_idx.get(&function.address).copied().unwrap_or(0);
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, bb) in function.basic_blocks.iter().enumerate() {
+            for &target in &bb.edges {
+                if let Some(&j) = addr_to_idx.get(&target) {
+                    if !succs[i].contains(&j) {
+                        succs[i].push(j);
+                        preds[j].push(i);
+                    }
+                }
+            }
+        }
+        let total_block_insns: usize = function
+            .basic_blocks
+            .iter()
+            .map(|bb| bb.instructions.len())
+            .sum();
+        let blocks_complete =
+            function.instructions.is_empty() || total_block_insns == function.instructions.len();
+        let in_loop = compute_in_loop(n, &succs);
+        let (rpo_num, idom) = if n <= MAX_CFG_ANALYSIS_BLOCKS {
+            compute_rpo_and_idom(n, entry, &succs, &preds)
+        } else {
+            (vec![usize::MAX; n], vec![usize::MAX; n])
+        };
+
+        let mut block_keys = Vec::with_capacity(n);
+        let mut block_hashes = Vec::with_capacity(n);
+        let mut has_memory_sink = vec![false; n];
+        let mut has_guard = vec![false; n];
+        let mut has_bounds_branch = vec![false; n];
+        let mut is_exit_or_error = vec![false; n];
+
+        for (i, bb) in function.basic_blocks.iter().enumerate() {
+            let keys: Vec<String> = bb
+                .instructions
+                .iter()
+                .map(|ins| {
+                    normalized_instruction_content_with_context(ins, |op_idx| {
+                        contextual_operand(ins, op_idx)
+                    })
+                })
+                .collect();
+            let has_call_sink = has_memory_call_sink(&keys);
+            let has_loop_store = in_loop[i] && bb.instructions.iter().any(is_non_stack_memory_store);
+            has_memory_sink[i] = has_call_sink || has_loop_store;
+            has_guard[i] = keys.iter().any(|k| is_guard_instruction(k));
+            has_bounds_branch[i] = keys.iter().any(|k| is_bounds_or_sign_branch(k));
+            let has_error_call = keys.iter().any(|k| {
+                let mnemonic = k.split('\u{1f}').next().unwrap_or_default();
+                is_call_mnemonic(mnemonic) && contains_any(k, ERROR)
+            });
+            is_exit_or_error[i] = succs[i].is_empty() || has_error_call;
+            block_hashes.push(hash_block_keys(&keys));
+            block_keys.push(keys);
+        }
+
+        Some(Self {
+            entry,
+            succs,
+            preds,
+            rpo_num,
+            idom,
+            in_loop,
+            block_keys,
+            block_hashes,
+            has_memory_sink,
+            has_guard,
+            has_bounds_branch,
+            is_exit_or_error,
+            blocks_complete,
+        })
+    }
+
+    fn has_any_memory_sink(&self) -> bool {
+        self.has_memory_sink.iter().any(|&v| v)
+    }
+
+    fn has_inline_loop_sink(&self) -> bool {
+        self.in_loop
+            .iter()
+            .zip(&self.has_memory_sink)
+            .any(|(&l, &s)| l && s)
+    }
+
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        if self.rpo_num[a] == usize::MAX || self.rpo_num[b] == usize::MAX {
+            return false;
+        }
+        let mut curr = b;
+        while curr != a {
+            if curr == self.entry || self.idom[curr] == curr || self.idom[curr] == usize::MAX {
+                return false;
+            }
+            curr = self.idom[curr];
+        }
+        true
+    }
+
+    fn can_reach_any(&self, start: usize, targets: &[bool]) -> bool {
+        if targets[start] {
+            return true;
+        }
+        let mut visited = vec![false; self.succs.len()];
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(v) = stack.pop() {
+            for &w in &self.succs[v] {
+                if targets[w] {
+                    return true;
+                }
+                if !visited[w] {
+                    visited[w] = true;
+                    stack.push(w);
+                }
+            }
+        }
+        false
+    }
+
+    fn gates_any_sink(&self, guard_block: usize, sinks: &[bool]) -> GuardSinkRelation {
+        if self.succs.len() > MAX_CFG_ANALYSIS_BLOCKS {
+            return if sinks.iter().any(|&s| s) {
+                GuardSinkRelation::Gates
+            } else {
+                GuardSinkRelation::None
+            };
+        }
+        for (s, &is_sink) in sinks.iter().enumerate() {
+            if is_sink && s != guard_block && self.dominates(guard_block, s) {
+                return GuardSinkRelation::Dominates;
+            }
+        }
+        if self.can_reach_any(guard_block, sinks) {
+            return GuardSinkRelation::Gates;
+        }
+        GuardSinkRelation::None
+    }
+
+    fn has_non_sink_successor(&self, block: usize, sinks: &[bool]) -> bool {
+        self.succs[block]
+            .iter()
+            .any(|&succ| !self.can_reach_any(succ, sinks))
+    }
+}
+
+fn match_cfg_blocks(cfg_a: &FunctionCfg, cfg_b: &FunctionCfg) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    let na = cfg_a.block_keys.len();
+    let nb = cfg_b.block_keys.len();
+    let mut a_to_b = vec![None; na];
+    let mut b_to_a = vec![None; nb];
+
+    let pair = |a: usize, b: usize, a_to_b: &mut [Option<usize>], b_to_a: &mut [Option<usize>]| {
+        if a_to_b[a].is_none() && b_to_a[b].is_none() {
+            a_to_b[a] = Some(b);
+            b_to_a[b] = Some(a);
+            true
+        } else {
+            false
+        }
+    };
+
+    // Phase 1a: Seed entry blocks when they are identical or reasonably similar.
+    let ea = cfg_a.entry;
+    let eb = cfg_b.entry;
+    if cfg_a.block_hashes[ea] == cfg_b.block_hashes[eb]
+        || block_multiset_dice(&cfg_a.block_keys[ea], &cfg_b.block_keys[eb]) >= 0.4
+    {
+        pair(ea, eb, &mut a_to_b, &mut b_to_a);
+    }
+
+    // Phase 1b: Seed unique exact-hash blocks.
+    let mut unique_a: FxHashMap<u64, Option<usize>> = FxHashMap::default();
+    for (a, &h) in cfg_a.block_hashes.iter().enumerate() {
+        if a_to_b[a].is_some() {
+            continue;
+        }
+        unique_a
+            .entry(h)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(a));
+    }
+    let mut unique_b: FxHashMap<u64, Option<usize>> = FxHashMap::default();
+    for (b, &h) in cfg_b.block_hashes.iter().enumerate() {
+        if b_to_a[b].is_some() {
+            continue;
+        }
+        unique_b
+            .entry(h)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(b));
+    }
+    for (h, opt_a) in unique_a {
+        if let (Some(a), Some(Some(b))) = (opt_a, unique_b.get(&h)) {
+            pair(a, *b, &mut a_to_b, &mut b_to_a);
+        }
+    }
+
+    // Phase 2: Iterative CFG neighbor propagation (successors and predecessors).
+    for _ in 0..4 {
+        let mut progress = false;
+        let matched: Vec<(usize, usize)> = a_to_b
+            .iter()
+            .enumerate()
+            .filter_map(|(a, b)| b.map(|b| (a, b)))
+            .collect();
+        for (a, b) in matched {
+            for (neighbors_a, neighbors_b) in [
+                (&cfg_a.succs[a], &cfg_b.succs[b]),
+                (&cfg_a.preds[a], &cfg_b.preds[b]),
+            ] {
+                let ua: Vec<usize> = neighbors_a
+                    .iter()
+                    .copied()
+                    .filter(|&x| a_to_b[x].is_none())
+                    .collect();
+                let ub: Vec<usize> = neighbors_b
+                    .iter()
+                    .copied()
+                    .filter(|&y| b_to_a[y].is_none())
+                    .collect();
+                if ua.is_empty() || ub.is_empty() {
+                    continue;
+                }
+                if ua.len() == 1 && ub.len() == 1 {
+                    let sa = ua[0];
+                    let sb = ub[0];
+                    if cfg_a.block_hashes[sa] == cfg_b.block_hashes[sb]
+                        || block_multiset_dice(&cfg_a.block_keys[sa], &cfg_b.block_keys[sb]) >= 0.25
+                    {
+                        progress |= pair(sa, sb, &mut a_to_b, &mut b_to_a);
+                    }
+                    continue;
+                }
+                for &sa in &ua {
+                    if a_to_b[sa].is_some() {
+                        continue;
+                    }
+                    let mut best: Option<(usize, f64)> = None;
+                    let mut second = 0.0f64;
+                    for &sb in &ub {
+                        if b_to_a[sb].is_some() {
+                            continue;
+                        }
+                        let sim = if cfg_a.block_hashes[sa] == cfg_b.block_hashes[sb] {
+                            1.0
+                        } else {
+                            block_multiset_dice(&cfg_a.block_keys[sa], &cfg_b.block_keys[sb])
+                        };
+                        match best {
+                            None => best = Some((sb, sim)),
+                            Some((_, best_sim)) if sim > best_sim => {
+                                second = best_sim;
+                                best = Some((sb, sim));
+                            }
+                            Some(_) => {
+                                second = second.max(sim);
+                            }
+                        }
+                    }
+                    if let Some((sb, best_sim)) = best {
+                        if best_sim >= 0.5 && (best_sim - second >= 0.1 || best_sim == 1.0 && second < 1.0) {
+                            progress |= pair(sa, sb, &mut a_to_b, &mut b_to_a);
+                        }
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    (a_to_b, b_to_a)
+}
+
+#[derive(Default)]
+struct CfgDelta {
+    has_after_cfg_sinks: bool,
+    has_before_cfg_sinks: bool,
+    added_bounds_relation: GuardSinkRelation,
+    removed_bounds_relation: GuardSinkRelation,
+    added_guard_relation: GuardSinkRelation,
+    removed_guard_relation: GuardSinkRelation,
+    reordered_guard_dominates_sink: bool,
+    removed_dominating_guard: bool,
+    retargeted_branch_guards_sink: bool,
+}
+
+fn analyze_cfg_delta(cfg_a: Option<&FunctionCfg>, cfg_b: Option<&FunctionCfg>) -> CfgDelta {
+    let mut delta = CfgDelta::default();
+    let Some(cfg_b) = cfg_b else {
+        return delta;
+    };
+    delta.has_after_cfg_sinks = cfg_b.blocks_complete && cfg_b.has_any_memory_sink();
+    let Some(cfg_a) = cfg_a else {
+        // Added (B-only) function: every block in B is new.
+        if delta.has_after_cfg_sinks {
+            for b in 0..cfg_b.block_keys.len() {
+                if cfg_b.has_bounds_branch[b] {
+                    delta.added_bounds_relation = delta
+                        .added_bounds_relation
+                        .join(cfg_b.gates_any_sink(b, &cfg_b.has_memory_sink));
+                }
+                if cfg_b.has_guard[b] {
+                    delta.added_guard_relation = delta
+                        .added_guard_relation
+                        .join(cfg_b.gates_any_sink(b, &cfg_b.has_memory_sink));
+                }
+            }
+        }
+        return delta;
+    };
+
+    delta.has_before_cfg_sinks = cfg_a.blocks_complete && cfg_a.has_any_memory_sink();
+    if !cfg_a.blocks_complete
+        || !cfg_b.blocks_complete
+        || cfg_a.block_keys.len() > MAX_CFG_ANALYSIS_BLOCKS
+        || cfg_b.block_keys.len() > MAX_CFG_ANALYSIS_BLOCKS
+    {
+        // Large CFG fallback: preserve function-wide semantics.
+        if delta.has_after_cfg_sinks {
+            delta.added_bounds_relation = GuardSinkRelation::Gates;
+            delta.added_guard_relation = GuardSinkRelation::Gates;
+        }
+        if delta.has_before_cfg_sinks {
+            delta.removed_bounds_relation = GuardSinkRelation::Gates;
+            delta.removed_guard_relation = GuardSinkRelation::Gates;
+        }
+        return delta;
+    }
+
+    let (a_to_b, b_to_a) = match_cfg_blocks(cfg_a, cfg_b);
+
+    // 1. Per-block guard/bounds additions & removals checked against sink domination/reachability.
+    if delta.has_after_cfg_sinks {
+        for (b, matched_a) in b_to_a.iter().enumerate() {
+            let added = match *matched_a {
+                None => cfg_b.block_keys[b]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                Some(a) => multiset_added(&cfg_a.block_keys[a], &cfg_b.block_keys[b]),
+            };
+            if added.is_empty() {
+                continue;
+            }
+            if added.iter().any(|ins| is_bounds_or_sign_branch(ins)) {
+                delta.added_bounds_relation = delta
+                    .added_bounds_relation
+                    .join(cfg_b.gates_any_sink(b, &cfg_b.has_memory_sink));
+            }
+            if added.iter().any(|ins| is_guard_instruction(ins)) {
+                delta.added_guard_relation = delta
+                    .added_guard_relation
+                    .join(cfg_b.gates_any_sink(b, &cfg_b.has_memory_sink));
+            }
+        }
+    }
+    if delta.has_before_cfg_sinks {
+        for (a, matched_b) in a_to_b.iter().enumerate() {
+            let removed = match *matched_b {
+                None => cfg_a.block_keys[a]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                Some(b) => multiset_added(&cfg_b.block_keys[b], &cfg_a.block_keys[a]),
+            };
+            if removed.is_empty() {
+                continue;
+            }
+            if removed.iter().any(|ins| is_bounds_or_sign_branch(ins)) {
+                delta.removed_bounds_relation = delta
+                    .removed_bounds_relation
+                    .join(cfg_a.gates_any_sink(a, &cfg_a.has_memory_sink));
+            }
+            if removed.iter().any(|ins| is_guard_instruction(ins)) {
+                delta.removed_guard_relation = delta
+                    .removed_guard_relation
+                    .join(cfg_a.gates_any_sink(a, &cfg_a.has_memory_sink));
+            }
+        }
+    }
+
+    // 2. Dominance flips: matched guard moved to dominate (or stop dominating) a matched sink.
+    let matched_sinks: Vec<(usize, usize)> = a_to_b
         .iter()
         .enumerate()
-        .any(|(i, bb)| in_loop[i] && bb.instructions.iter().any(is_non_stack_memory_store))
+        .filter_map(|(sa, opt_sb)| {
+            let sb = (*opt_sb)?;
+            (cfg_a.has_memory_sink[sa] || cfg_b.has_memory_sink[sb]).then_some((sa, sb))
+        })
+        .collect();
+    if !matched_sinks.is_empty() {
+        for (ga, opt_gb) in a_to_b.iter().enumerate() {
+            let Some(gb) = *opt_gb else {
+                continue;
+            };
+            if !cfg_a.has_guard[ga] || !cfg_b.has_guard[gb] {
+                continue;
+            }
+            for &(sa, sb) in &matched_sinks {
+                if ga == sa || gb == sb {
+                    continue;
+                }
+                let dom_before = cfg_a.dominates(ga, sa);
+                let dom_after = cfg_b.dominates(gb, sb);
+                if dom_after
+                    && !dom_before
+                    && cfg_b.succs[gb].len() >= 2
+                    && (cfg_b.has_bounds_branch[gb]
+                        || cfg_b.has_non_sink_successor(gb, &cfg_b.has_memory_sink))
+                {
+                    delta.reordered_guard_dominates_sink = true;
+                } else if dom_before
+                    && !dom_after
+                    && cfg_a.succs[ga].len() >= 2
+                    && (cfg_a.has_bounds_branch[ga]
+                        || cfg_a.has_non_sink_successor(ga, &cfg_a.has_memory_sink))
+                {
+                    delta.removed_dominating_guard = true;
+                }
+            }
+        }
+    }
+
+    // 3. Retargeted conditional branches: matched branch block whose outgoing target changed
+    //    to an exit/error path around a sink, or away from a matched memory sink.
+    for (a, opt_b) in a_to_b.iter().enumerate() {
+        let Some(b) = *opt_b else {
+            continue;
+        };
+        if !cfg_a.has_guard[a]
+            || !cfg_b.has_guard[b]
+            || cfg_a.succs[a].len() < 2
+            || cfg_b.succs[b].len() < 2
+        {
+            continue;
+        }
+        let had_exit_or_error_succ = cfg_a.succs[a].iter().any(|&sa| cfg_a.is_exit_or_error[sa]);
+        let redirect_to_error_gating_sink = !had_exit_or_error_succ
+            && cfg_b.succs[b].iter().any(|&sb| {
+                let is_new_target = match b_to_a[sb] {
+                    Some(sa) => !cfg_a.succs[a].contains(&sa),
+                    None => !cfg_a
+                        .succs[a]
+                        .iter()
+                        .any(|&sa| cfg_a.block_hashes[sa] == cfg_b.block_hashes[sb]),
+                };
+                is_new_target && cfg_b.is_exit_or_error[sb]
+            })
+            && cfg_b.gates_any_sink(b, &cfg_b.has_memory_sink) != GuardSinkRelation::None;
+        let redirect_away_from_sink = cfg_a.succs[a].iter().any(|&sa| {
+            cfg_a.has_memory_sink[sa]
+                && a_to_b[sa].is_some_and(|sb| !cfg_b.succs[b].contains(&sb))
+        });
+        if redirect_to_error_gating_sink || redirect_away_from_sink {
+            delta.retargeted_branch_guards_sink = true;
+        }
+    }
+
+    delta
 }
 
 fn observe_instruction(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &str) {
@@ -997,12 +1586,18 @@ fn direct_node(
                 .map(|label| format!("{direction}: {label}")),
         );
     }
+    let cfg_a = before.and_then(FunctionCfg::build);
+    let cfg_b = FunctionCfg::build(after);
+    let cfg_delta = analyze_cfg_delta(cfg_a.as_ref(), cfg_b.as_ref());
     let existing_memory_sink = has_memory_call_sink(&after_instructions)
         || has_memory_call_sink(&before_instructions)
-        || has_inline_memory_write_loop(after)
-        || before.is_some_and(has_inline_memory_write_loop);
+        || cfg_b.as_ref().is_some_and(FunctionCfg::has_inline_loop_sink)
+        || cfg_a.as_ref().is_some_and(FunctionCfg::has_inline_loop_sink);
     // An added or removed bounds/sign branch in a function with an existing
     // memory sink is direct bounds-checking evidence even in stripped assembly.
+    // When CFG basic blocks are available, require that the changed branch
+    // actually dominates or can reach a memory sink (filtering out unrelated
+    // checks strictly after all sinks or on disjoint paths).
     let added_bounds_branch = added_instructions
         .iter()
         .any(|instruction| is_bounds_or_sign_branch(instruction));
@@ -1010,12 +1605,64 @@ fn direct_node(
         .iter()
         .any(|instruction| is_bounds_or_sign_branch(instruction));
     if added_bounds_branch && existing_memory_sink {
-        join_fact(&mut facts.numeric, 2);
-        evidence.insert("added bounds/sign check in a function with a memory operation".into());
+        if cfg_delta.has_after_cfg_sinks {
+            match cfg_delta.added_bounds_relation {
+                GuardSinkRelation::Dominates => {
+                    join_fact(&mut facts.numeric, 2);
+                    evidence
+                        .insert("added bounds/sign check dominating a memory operation".into());
+                }
+                GuardSinkRelation::Gates => {
+                    join_fact(&mut facts.numeric, 2);
+                    evidence.insert("added bounds/sign check gating a memory operation".into());
+                }
+                GuardSinkRelation::None => {}
+            }
+        } else {
+            join_fact(&mut facts.numeric, 2);
+            evidence.insert("added bounds/sign check in a function with a memory operation".into());
+        }
     }
     if removed_bounds_branch && existing_memory_sink {
+        if cfg_delta.has_before_cfg_sinks {
+            match cfg_delta.removed_bounds_relation {
+                GuardSinkRelation::Dominates => {
+                    join_fact(&mut facts.numeric, 2);
+                    evidence
+                        .insert("removed bounds/sign check dominating a memory operation".into());
+                }
+                GuardSinkRelation::Gates => {
+                    join_fact(&mut facts.numeric, 2);
+                    evidence.insert("removed bounds/sign check gating a memory operation".into());
+                }
+                GuardSinkRelation::None => {}
+            }
+        } else {
+            join_fact(&mut facts.numeric, 2);
+            evidence
+                .insert("removed bounds/sign check in a function with a memory operation".into());
+        }
+    }
+    // CFG-aware signals that survive flat multiset normalization:
+    // - reordered checks (dominance flip over a memory sink)
+    // - retargeted conditional branches guarding a memory sink
+    let cfg_structural_delta = cfg_delta.reordered_guard_dominates_sink
+        || cfg_delta.removed_dominating_guard
+        || cfg_delta.retargeted_branch_guards_sink;
+    if cfg_delta.reordered_guard_dominates_sink {
+        join_fact(&mut facts.guard, 2);
         join_fact(&mut facts.numeric, 2);
-        evidence.insert("removed bounds/sign check in a function with a memory operation".into());
+        evidence.insert("reordered guard to dominate a memory operation".into());
+    }
+    if cfg_delta.removed_dominating_guard {
+        join_fact(&mut facts.guard, 2);
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("guard no longer dominates a memory operation".into());
+    }
+    if cfg_delta.retargeted_branch_guards_sink {
+        join_fact(&mut facts.guard, 2);
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("retargeted conditional branch guarding a memory operation".into());
     }
     // Changing signedness across the delta (signed <-> unsigned branch,
     // sign-extend <-> zero-extend, signed <-> unsigned division or right shift)
@@ -1066,12 +1713,43 @@ fn direct_node(
         .iter()
         .any(|instruction| is_guard_instruction(instruction));
     if added_guard && existing_memory_sink {
-        join_fact(&mut facts.memory, 1);
-        evidence.insert("added guard in a function with an existing memory operation".into());
+        if cfg_delta.has_after_cfg_sinks {
+            match cfg_delta.added_guard_relation {
+                GuardSinkRelation::Dominates => {
+                    join_fact(&mut facts.memory, 1);
+                    evidence.insert("added guard dominating an existing memory operation".into());
+                }
+                GuardSinkRelation::Gates => {
+                    join_fact(&mut facts.memory, 1);
+                    evidence.insert("added guard gating an existing memory operation".into());
+                }
+                GuardSinkRelation::None => {}
+            }
+        } else {
+            join_fact(&mut facts.memory, 1);
+            evidence.insert("added guard in a function with an existing memory operation".into());
+        }
     }
     if removed_guard && existing_memory_sink {
+        if cfg_delta.has_before_cfg_sinks {
+            match cfg_delta.removed_guard_relation {
+                GuardSinkRelation::Dominates => {
+                    join_fact(&mut facts.memory, 1);
+                    evidence.insert("removed guard dominating an existing memory operation".into());
+                }
+                GuardSinkRelation::Gates => {
+                    join_fact(&mut facts.memory, 1);
+                    evidence.insert("removed guard gating an existing memory operation".into());
+                }
+                GuardSinkRelation::None => {}
+            }
+        } else {
+            join_fact(&mut facts.memory, 1);
+            evidence.insert("removed guard in a function with an existing memory operation".into());
+        }
+    }
+    if cfg_structural_delta {
         join_fact(&mut facts.memory, 1);
-        evidence.insert("removed guard in a function with an existing memory operation".into());
     }
     if (signedness_branch_change || signedness_extend_change || signedness_arith_change)
         && existing_memory_sink
@@ -1124,6 +1802,7 @@ fn direct_node(
         && removed_instructions.is_empty()
         && added_strings.is_empty()
         && before_strings.keys().all(|key| after_strings.contains_key(key))
+        && !cfg_structural_delta
     {
         counter.insert("no semantic delta evidence was extracted".into());
     }
@@ -2130,7 +2809,11 @@ mod tests {
         );
         after.instructions[2].operand_types = vec![67];
         let mut matches = vec![changed(&before, &after)];
-        assess_diff(&[before.clone()], &[after.clone()], &mut matches);
+        assess_diff(
+            std::slice::from_ref(&before),
+            std::slice::from_ref(&after),
+            &mut matches,
+        );
         assert_eq!(matches[0].security.facts.numeric, 2);
         assert_eq!(matches[0].security.facts.memory, 1);
         assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
@@ -2233,5 +2916,181 @@ mod tests {
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
         assert!(!matches[0].security.propagated);
+    }
+
+    type BlockSpec<'a> = (u64, &'a [(&'a str, &'a str)], &'a [u64]);
+
+    fn cfg_function(address: u64, name: &str, blocks: &[BlockSpec<'_>]) -> FunctionInfo {
+        let mut basic_blocks = Vec::with_capacity(blocks.len());
+        let mut instructions = Vec::new();
+        for &(bb_addr, insns, edges) in blocks {
+            let mut bb_insns = Vec::with_capacity(insns.len());
+            for (i, &(mnemonic, operand)) in insns.iter().enumerate() {
+                let ins = InstructionInfo {
+                    address: bb_addr + (i as u64) * 4,
+                    mnemonic: mnemonic.into(),
+                    operands: if operand.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![operand.into()]
+                    },
+                    ..Default::default()
+                };
+                instructions.push(ins.clone());
+                bb_insns.push(ins);
+            }
+            basic_blocks.push(crate::BasicBlockInfo {
+                address: bb_addr,
+                edges: edges.to_vec(),
+                instruction_count: bb_insns.len(),
+                instructions: bb_insns,
+                ..Default::default()
+            });
+        }
+        FunctionInfo {
+            address,
+            name: name.into(),
+            instruction_count: instructions.len(),
+            basic_blocks,
+            instructions,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dominator_check_distinguishes_dominating_guard_from_post_sink_check() {
+        // Dominating guard: entry(guard) -> sink(memcpy) / exit.
+        let before = cfg_function(
+            0x1000,
+            "sub_1000",
+            &[
+                (0x1000, &[("mov", "x0, x1")], &[0x1010]),
+                (0x1010, &[("bl", "memcpy")], &[0x1020]),
+                (0x1020, &[("ret", "")], &[]),
+            ],
+        );
+        let after_dom = cfg_function(
+            0x2000,
+            "sub_2000",
+            &[
+                (0x2000, &[("mov", "x0, x1"), ("cmp", "x2, 0x40"), ("b.hi", "0x2020")], &[0x2010, 0x2020]),
+                (0x2010, &[("bl", "memcpy")], &[0x2020]),
+                (0x2020, &[("ret", "")], &[]),
+            ],
+        );
+        let mut dom_matches = vec![changed(&before, &after_dom)];
+        assess_diff(std::slice::from_ref(&before), &[after_dom], &mut dom_matches);
+        assert_eq!(dom_matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(dom_matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|e| e == "added bounds/sign check dominating a memory operation"));
+
+        // Post-sink unrelated check: entry -> sink(memcpy) -> late_check(b.hi) -> exit.
+        // The added bounds branch cannot reach the memory sink, so it must NOT be Strong.
+        let after_post = cfg_function(
+            0x3000,
+            "sub_3000",
+            &[
+                (0x3000, &[("mov", "x0, x1")], &[0x3010]),
+                (0x3010, &[("bl", "memcpy")], &[0x3020]),
+                (0x3020, &[("cmp", "x3, 5"), ("b.hi", "0x3030")], &[0x3030, 0x3040]),
+                (0x3030, &[("mov", "x0, 1")], &[0x3040]),
+                (0x3040, &[("ret", "")], &[]),
+            ],
+        );
+        let mut post_matches = vec![changed(&before, &after_post)];
+        assess_diff(&[before], &[after_post], &mut post_matches);
+        assert_ne!(post_matches[0].security.state, SecurityRelevanceState::Strong);
+        assert_eq!(post_matches[0].security.facts.numeric, 0);
+        assert_eq!(post_matches[0].security.facts.memory, 0);
+    }
+
+    #[test]
+    fn reordered_guard_dominance_flip_is_detected_with_zero_multiset_delta() {
+        // Before: entry -> sink(memcpy) -> guard(cmp/b.hi -> err / ok) -> ret.
+        // After:  entry -> guard(cmp/b.hi -> err / sink) -> sink(memcpy) -> ret.
+        // Identical instruction multiset, but guard now dominates memcpy.
+        let before = cfg_function(
+            0x1000,
+            "sub_1000",
+            &[
+                (0x1000, &[("mov", "x0, x1")], &[0x1010]),
+                (0x1010, &[("bl", "memcpy")], &[0x1020]),
+                (0x1020, &[("cmp", "x2, 0x40"), ("b.hi", "0x1030")], &[0x1030, 0x1040]),
+                (0x1030, &[("mov", "x0, -1"), ("ret", "")], &[]),
+                (0x1040, &[("mov", "x0, 0"), ("ret", "")], &[]),
+            ],
+        );
+        let after = cfg_function(
+            0x2000,
+            "sub_2000",
+            &[
+                (0x2000, &[("mov", "x0, x1")], &[0x2010]),
+                (0x2010, &[("cmp", "x2, 0x40"), ("b.hi", "0x2030")], &[0x2030, 0x2020]),
+                (0x2020, &[("bl", "memcpy")], &[0x2040]),
+                (0x2030, &[("mov", "x0, -1"), ("ret", "")], &[]),
+                (0x2040, &[("mov", "x0, 0"), ("ret", "")], &[]),
+            ],
+        );
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(
+            std::slice::from_ref(&before),
+            std::slice::from_ref(&after),
+            &mut matches,
+        );
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|e| e == "reordered guard to dominate a memory operation"));
+        assert!(matches[0].security.counter_evidence.is_empty());
+
+        // Reverse direction (regression): guard no longer dominates memcpy.
+        let mut rev_matches = vec![changed(&after, &before)];
+        assess_diff(&[after], &[before], &mut rev_matches);
+        assert_eq!(rev_matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(rev_matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|e| e == "guard no longer dominates a memory operation"));
+    }
+
+    #[test]
+    fn retargeted_conditional_branch_to_error_block_is_detected_with_zero_multiset_delta() {
+        // Before: entry(cmp/b.hi) jumps to fallthrough_ok (0x1010) or sink (0x1020).
+        // After:  entry(cmp/b.hi) redirects the taken edge to error_ret (0x2030), bypassing sink.
+        let before = cfg_function(
+            0x1000,
+            "sub_1000",
+            &[
+                (0x1000, &[("cmp", "x2, 0x40"), ("b.hi", "0x1010")], &[0x1010, 0x1020]),
+                (0x1010, &[("add", "x2, x2, 1")], &[0x1020]),
+                (0x1020, &[("bl", "memcpy")], &[0x1030]),
+                (0x1030, &[("mov", "x0, -1"), ("ret", "")], &[]),
+            ],
+        );
+        let after = cfg_function(
+            0x2000,
+            "sub_2000",
+            &[
+                (0x2000, &[("cmp", "x2, 0x40"), ("b.hi", "0x2030")], &[0x2030, 0x2020]),
+                (0x2010, &[("add", "x2, x2, 1")], &[0x2020]),
+                (0x2020, &[("bl", "memcpy")], &[0x2030]),
+                (0x2030, &[("mov", "x0, -1"), ("ret", "")], &[]),
+            ],
+        );
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|e| e == "retargeted conditional branch guarding a memory operation"));
+        assert!(matches[0].security.counter_evidence.is_empty());
     }
 }
