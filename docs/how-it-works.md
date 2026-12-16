@@ -538,27 +538,41 @@ scored in a finite product lattice over direct patch-delta facts:
 - Conditional x86 jumps, ARM/RISC-V condition branches, and branchless guard
   instructions (`cmov*`, `setcc`, `csel`, `cset`, `cmn`, `tst`, `ccmp`) count as
   guards; ARM bitwise operations and unconditional branches do not. Explicit
-  overflow branches (`jo`, `jno`, `b.vs`, `b.vc`, `into`) and unsigned bounds
-  branches (`b.ls`, `b.hi`, `ja`, `jb`, ...) added in a function with an
-  existing memory/lifetime sink record direct `numeric` evidence (`2`).
+  overflow branches (`jo`, `jno`, `b.vs`, `b.vc`, `into`), signed or unsigned
+  bounds/sign-check branches (`b.ls`, `b.hi`, `b.lt`, `b.le`, `ja`, `jb`,
+  `jl`, `jle`, `js`, ...) added or removed in a function with an existing
+  memory sink (a named memory/lifetime call or a CFG loop performing non-stack
+  memory writes), and signedness swaps across the delta (signed↔unsigned
+  branches, sign↔zero extensions, signed↔unsigned shifts/divisions) record
+  direct `numeric` evidence (`2`).
 - Vocabulary matching enforces word-start boundaries on short/ambiguous terms
-  while preserving CamelCase boundaries (`SendRSAResponse`,
-  `SaveAdvertisedAuthTypes`, `CreateFileW`, `ExFreePool`) and excluding known
-  false extensions (`copyright`, `author`, `statement`, `ready`, `freeze`).
+  (including `trace` and `signed`) while preserving CamelCase and acronym+Word
+  boundaries (`SendRSAResponse`, `SaveAdvertisedAuthTypes`, `HTTPAuth`,
+  `SSLFree`, `CreateFileW`, `ExFreePool`) and excluding known false extensions
+  (`copyright`, `author`, `statement`, `ready`, `freeze`). Security-relevant
+  lifetime words such as `freed` and syscalls such as `rename` and `ptrace`
+  are no longer suppressed or penalized as maintenance churn.
 - Baseline function names supply level-1 context when the patched target is
   stripped, recursive self-edges are excluded from propagation, and lattice
-  scoring is strictly monotone (`direct_score <= score`; propagated patterns
-  take `linear.max(0.58)`).
+  scoring is strictly monotone (`direct_score <= score`; neighbor propagation
+  accumulates independently in `propagated_facts` and boosts only the specific
+  pattern it supports).
 - Generated `WPP_<hex>_Traceguids` operands are treated as instrumentation
   identity churn, so they alone do not supply maintenance (logging)
-  counter-evidence. Ordinary tracing changes still do.
+  counter-evidence. Ordinary tracing changes still record counter-evidence;
+  `Strong` security patterns remain `Strong` (keeping their counter-evidence
+  visible), while weaker `Possible` matches with maintenance overlap become
+  `Conflicting`.
 
 Direct facts join one-hop call-neighbor context in a single pass. A function
 accepts context only when it has at least two independent direct patch
 mechanics; only direct facts transfer, and propagated context is never passed
 on. The result is `Unknown`, `Possible`, `Strong`, or `Conflicting`:
 
-- `Strong` requires direct security-semantic evidence.
+- `Strong` requires direct security-semantic evidence (including a direct
+  guard paired with newly added/removed auth-protocol-state strings across
+  three independent dimensions, while string-only changes and unchanged
+  function names with a lone guard remain excluded).
 - Ambiguous non-binding pairs are capped at `Possible`.
 - **Security: relevant** shows every `Strong` and `Conflicting` row, plus
   `Possible` rows with a direct score of at least 0.39, or a direct score of at
@@ -567,17 +581,22 @@ on. The result is `Unknown`, `Possible`, `Strong`, or `Conflicting`:
 - Byte-size filters are independent of security scores, so low-scoring
   structural changes remain reachable.
 
-Patch signatures (signature schema 17) record whole-block insertions and
-deletions as semantic lines and treat a confirmed absent anchor block as
-evaluated zero-similarity evidence. They prefer HLIL over MLIL, retain line
-addresses for navigation, and score patch blocks by diff index so structured
-nodes can share a source address. Graph-local labels and generated jump-table
-relocations are cosmetic; changed bounds and call targets remain semantic.
-Signature schema 17 aligns the C++ security-relevance lattice with the Rust
-engine: relational guard detection excludes pointer dereferences (`->`) and bit
-shifts (`<<`, `>>`), short vocabulary terms enforce word-start and CamelCase
-boundaries, string references supply context only, and trivial constants (`0`,
-`1`, `-1`) do not flag numeric risk.
+Patch signatures (signature schema 18, paired with match schema 28) record
+whole-block insertions and deletions as semantic lines and treat a confirmed
+absent anchor block as evaluated zero-similarity evidence. They prefer HLIL
+over MLIL, retain line addresses for navigation, and score patch blocks by
+diff index so structured nodes can share a source address. Graph-local labels
+and generated jump-table relocations are cosmetic; changed bounds and call
+targets remain semantic. Signature schema 18 aligns the C++ security-relevance
+lattice with the Rust engine: relational guard detection excludes pointer
+dereferences (`->`) and bit shifts (`<<`, `>>`), short vocabulary terms
+enforce word-start and acronym+Word CamelCase boundaries, HLIL/MLIL signedness
+operators (`s<`, `u<`, `sx.`, `zx.`) and signed↔unsigned flips count as
+numeric risk, standalone bounds checks (`guard && numericRisk`) reach `Strong`,
+`WPP_<hex>_Traceguids` churn is ignored, `Strong` patterns stay `Strong` under
+logging counter-evidence (removed guards/authorization still demote to
+`Conflicting`), string references supply context only, and trivial constants
+(`0`, `1`, `-1`) do not flag numeric risk.
 
 Security labels are heuristic triage, not vulnerability findings. The rules
 above are the current ones; earlier schemas used different filters, recorded in
@@ -694,7 +713,7 @@ identities as block matching. A changed use of a local established in another
 block therefore remains visible in the inline highlights. Meaningful variable
 names retain numeric suffixes; generated argument indices remain distinct,
 while recognized generated duplicate suffixes stay cosmetic. Patch-signature
-schema 17 rejects signatures computed before these fixes.
+schema 18 rejects signatures computed before these fixes.
 
 The Rust IL and block JSON endpoints also accept `generatedVariable` tokens
 (case-insensitive) from other frontends. Each distinct trimmed name receives a

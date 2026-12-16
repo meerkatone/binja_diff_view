@@ -318,6 +318,59 @@ int main()
 	    "added: remote user requested root file write helper; authentication state error"};
 	auto stringOnlyState = assessSecurityRelevance(stringOnly);
 	check(stringOnlyState.state != SecurityRelevanceState::Strong);
+
+	// Standalone bounds check (`guard && numericRisk`) must reach Strong.
+	PatchSignature boundsCheckOnly;
+	boundsCheckOnly.vulnerable = {1, 0x6300, "worker", 10};
+	boundsCheckOnly.fixed = {2, 0x7300, "worker", 12};
+	boundsCheckOnly.changedLines = {{"insert", "", "if (len > 0x40) return -1;",
+	    std::nullopt, std::nullopt}};
+	auto boundsCheckState = assessSecurityRelevance(boundsCheckOnly);
+	check(boundsCheckState.state == SecurityRelevanceState::Strong);
+	check(boundsCheckState.score >= 0.5);
+
+	// Singleton semantic dimensions (e.g. authentication + errorSemantics)
+	// must reach Possible rather than dropping to Unknown.
+	PatchSignature authErrorOnly;
+	authErrorOnly.vulnerable = {1, 0x6400, "worker", 10};
+	authErrorOnly.fixed = {2, 0x7400, "worker", 11};
+	authErrorOnly.changedLines = {{"insert", "", "HTTPAuth_denied();",
+	    std::nullopt, std::nullopt}};
+	auto authErrorState = assessSecurityRelevance(authErrorOnly);
+	check(authErrorState.state == SecurityRelevanceState::Possible);
+
+	// WPP trace GUID churn and ptrace must not add maintenance counter-evidence,
+	// and acronym+Word CamelCase (`SSLFree`) / `already_freed` must match memory.
+	PatchSignature wppAndAcronym;
+	wppAndAcronym.vulnerable = {1, 0x6500, "worker", 10};
+	wppAndAcronym.fixed = {2, 0x7500, "worker", 14};
+	wppAndAcronym.changedLines = {{"insert", "",
+	    "if (!already_freed) { SSLFree(ctx); ptrace(0); WPP_9907afff6807279fc60edbc71b8dfc63_Traceguids(); }",
+	    std::nullopt, std::nullopt}};
+	auto wppAndAcronymState = assessSecurityRelevance(wppAndAcronym);
+	check(wppAndAcronymState.state == SecurityRelevanceState::Strong);
+	check(wppAndAcronymState.counterEvidence.empty());
+
+	// Signedness change in HLIL (`s<` -> `u<` on unnamed variables) must reach Strong
+	// and record explicit signedness evidence.
+	PatchSignature signednessFix;
+	signednessFix.vulnerable = {1, 0x6600, "sub_1000", 10};
+	signednessFix.fixed = {2, 0x7600, "sub_2000", 10};
+	signednessFix.changedLines = {{"replace",
+	    "if (var_10 s< 0x40)", "if (var_10 u< 0x40)",
+	    std::nullopt, std::nullopt}};
+	auto signednessState = assessSecurityRelevance(signednessFix);
+	check(signednessState.state == SecurityRelevanceState::Strong);
+	check(std::any_of(signednessState.evidence.begin(), signednessState.evidence.end(),
+	    [](const std::string& e) { return e.find("signedness") != std::string::npos; }));
+
+	// A Strong security patch that also logs stays Strong while retaining
+	// logging counter-evidence.
+	PatchSignature strongWithLogging = guardedCopy;
+	strongWithLogging.changedCallTargets.push_back("added: os_log");
+	auto strongLogState = assessSecurityRelevance(strongWithLogging);
+	check(strongLogState.state == SecurityRelevanceState::Strong);
+	check(!strongLogState.counterEvidence.empty());
 	check(csvContents.contains("matches_by_method:Exact"));
 	check(csvContents.contains("Structural"));
 

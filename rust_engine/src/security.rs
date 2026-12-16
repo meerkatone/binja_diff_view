@@ -29,6 +29,8 @@ struct Node {
     address: u64,
     facts: SecurityFacts,
     direct_facts: SecurityFacts,
+    delta_string_facts: SecurityFacts,
+    propagated_facts: SecurityFacts,
     evidence: BTreeSet<String>,
     counter: BTreeSet<String>,
     neighbors: Vec<usize>,
@@ -154,7 +156,18 @@ const MEMORY: &[&str] = &[
     "kfree",
 ];
 const NUMERIC: &[&str] = &[
-    "length", "size", "count", "offset", "negative", "overflow", "range", "maximum", "minimum",
+    "length",
+    "size",
+    "count",
+    "offset",
+    "negative",
+    "overflow",
+    "underflow",
+    "signed",
+    "unsigned",
+    "range",
+    "maximum",
+    "minimum",
 ];
 const CRYPTO: &[&str] = &[
     "srp",
@@ -174,20 +187,19 @@ const MAINTENANCE: &[&str] = &[
     "metric",
     "telemetry",
     "cosmetic",
-    "rename",
     "copyright",
     "version string",
 ];
 
 /// Short terms that also occur inside unrelated words: `read` in `pthread`,
 /// `uid` in `cpuid`, `rsa` in `traversal`, `file` in `profile`, `free` in
-/// `freeze`, `copy` in `copyright`, `auth` in `author`, `state` in `statement`.
-/// They count only at the start of a word (and exclude known non-security
-/// extensions); common compound spellings such as `getuid` and `chroot` are
-/// listed explicitly in the vocabulary instead.
+/// `freeze`, `copy` in `copyright`, `auth` in `author`, `state` in `statement`,
+/// `trace` in `ptrace`/`ktrace`. They count only at the start of a word (and
+/// exclude known non-security extensions); common compound spellings such as
+/// `getuid` and `chroot` are listed explicitly in the vocabulary instead.
 const WORD_START_TERMS: &[&str] = &[
     "read", "uid", "gid", "rsa", "srp", "vnc", "tls", "root", "user", "file", "copy", "step",
-    "auth", "free", "state",
+    "auth", "free", "state", "trace", "signed",
 ];
 
 fn excluded_false_extension(rest: &str, term: &str) -> bool {
@@ -195,7 +207,7 @@ fn excluded_false_extension(rest: &str, term: &str) -> bool {
         "copy" => rest.starts_with("copyright"),
         "auth" => rest.starts_with("author"),
         "read" => rest.starts_with("ready"),
-        "free" => rest.starts_with("freez") || rest.starts_with("freed"),
+        "free" => rest.starts_with("freez"),
         "state" => rest.starts_with("statement"),
         _ => false,
     }
@@ -210,11 +222,15 @@ fn is_word_start(raw: &str, index: usize) -> bool {
     if !prev.is_ascii_alphabetic() {
         return true;
     }
-    // Preserve CamelCase word boundaries (e.g. `SaveAdvertisedAuthTypes`,
-    // `SendRSAResponse`, `CreateFileW`, `ExFreePool`) that lowercasing erases.
-    bytes
-        .get(index)
-        .is_some_and(|&curr| curr.is_ascii_uppercase() && prev.is_ascii_lowercase())
+    // Preserve CamelCase word boundaries, including after acronyms:
+    // `SaveAdvertisedAuthTypes`, `SendRSAResponse`, `HTTPAuth`, `SSLFree`, `CreateFileW`.
+    bytes.get(index).is_some_and(|&curr| {
+        curr.is_ascii_uppercase()
+            && (prev.is_ascii_lowercase()
+                || bytes
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_ascii_lowercase()))
+    })
 }
 
 fn contains_term_with_raw(lower: &str, raw: &str, term: &str) -> bool {
@@ -248,19 +264,25 @@ fn contains_any(text: &str, terms: &[&str]) -> bool {
 }
 
 fn is_generated_wpp_trace_identifier(value: &str) -> bool {
-    let value = value
+    let lower: Cow<'_, str> = if value.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(value)
+    };
+    let trimmed = lower
         .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_');
-    let Some(value) = value.strip_prefix("wpp_") else {
+    let Some(rest) = trimmed.strip_prefix("wpp_") else {
         return false;
     };
-    let Some(identifier) = value.strip_suffix("_traceguids") else {
+    let Some(identifier) = rest.strip_suffix("_traceguids") else {
         return false;
     };
     identifier.len() == 32 && identifier.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn contains_substantive_maintenance(text: &str) -> bool {
-    text.split('\u{1f}')
+fn contains_substantive_maintenance(raw_text: &str) -> bool {
+    raw_text
+        .split('\u{1f}')
         .any(|part| !is_generated_wpp_trace_identifier(part) && contains_any(part, MAINTENANCE))
 }
 
@@ -438,7 +460,7 @@ fn observe(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, raw_text:
         CRYPTO,
         "cryptographic/authentication mechanism",
     );
-    if contains_substantive_maintenance(&text) {
+    if contains_substantive_maintenance(raw_text) {
         join_fact(&mut facts.maintenance, level);
         evidence.insert("maintenance-only vocabulary".to_string());
     }
@@ -592,11 +614,330 @@ fn is_unsigned_bounds_branch(text: &str) -> bool {
     )
 }
 
+fn is_signed_bounds_branch(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(
+        mnemonic,
+        "jg" | "jge"
+            | "jl"
+            | "jle"
+            | "jng"
+            | "jnge"
+            | "jnl"
+            | "jnle"
+            | "js"
+            | "jns"
+            | "b.gt"
+            | "b.ge"
+            | "b.lt"
+            | "b.le"
+            | "b.mi"
+            | "b.pl"
+            | "bgt"
+            | "bge"
+            | "blt"
+            | "ble"
+            | "bmi"
+            | "bpl"
+            | "bltz"
+            | "bgez"
+            | "blez"
+            | "bgtz"
+    )
+}
+
+fn is_bounds_or_sign_branch(text: &str) -> bool {
+    is_unsigned_bounds_branch(text) || is_signed_bounds_branch(text)
+}
+
+fn is_sign_extend_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(
+        mnemonic,
+        "movsx"
+            | "movsxd"
+            | "movsbq"
+            | "movswq"
+            | "movslq"
+            | "movsbl"
+            | "movswl"
+            | "movsbw"
+            | "cdq"
+            | "cdqe"
+            | "cqo"
+            | "cbw"
+            | "cwde"
+            | "sxtw"
+            | "sxth"
+            | "sxtb"
+            | "sbfx"
+            | "sbfiz"
+            | "ldrsw"
+            | "ldrsh"
+            | "ldrsb"
+            | "ldursw"
+            | "ldursh"
+            | "ldursb"
+    )
+}
+
+fn is_zero_extend_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(
+        mnemonic,
+        "movzx"
+            | "movzbq"
+            | "movzwq"
+            | "movzbl"
+            | "movzwl"
+            | "movzbw"
+            | "uxtw"
+            | "uxth"
+            | "uxtb"
+            | "ubfx"
+            | "ubfiz"
+    )
+}
+
+fn is_signed_div_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(mnemonic, "idiv" | "idivb" | "idivw" | "idivl" | "idivq" | "sdiv")
+}
+
+fn is_unsigned_div_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(mnemonic, "div" | "divb" | "divw" | "divl" | "divq" | "udiv")
+}
+
+fn is_arithmetic_shift_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(
+        mnemonic,
+        "sar" | "sarb" | "sarw" | "sarl" | "sarq" | "asr" | "asrv" | "sra" | "srai" | "sraw"
+            | "srawi"
+    )
+}
+
+fn is_logical_shift_instruction(text: &str) -> bool {
+    let mnemonic = text.split('\u{1f}').next().unwrap_or_default();
+    matches!(
+        mnemonic,
+        "shr" | "shrb" | "shrw" | "shrl" | "shrq" | "lsr" | "lsrv" | "srl" | "srli" | "srlw"
+            | "srlwi"
+    )
+}
+
+fn has_opposite_pair(
+    removed: &[&str],
+    added: &[&str],
+    left: fn(&str) -> bool,
+    right: fn(&str) -> bool,
+) -> bool {
+    (removed.iter().any(|i| left(i)) && added.iter().any(|i| right(i)))
+        || (removed.iter().any(|i| right(i)) && added.iter().any(|i| left(i)))
+}
+
 fn has_memory_call_sink(instructions: &[String]) -> bool {
     instructions.iter().any(|instruction| {
         let mnemonic = instruction.split('\u{1f}').next().unwrap_or_default();
         is_call_mnemonic(mnemonic) && contains_any(instruction, MEMORY)
     })
+}
+
+fn is_stack_or_global_base_token(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "rsp" | "rbp" | "esp" | "ebp" | "rip" | "eip" | "x29" | "fp" | "sp" | "s0"
+    )
+}
+
+fn is_x86_mem_qualifier(token: &str) -> bool {
+    matches!(
+        token.trim().to_ascii_lowercase().as_str(),
+        "byte"
+            | "word"
+            | "dword"
+            | "qword"
+            | "oword"
+            | "tword"
+            | "xmmword"
+            | "ymmword"
+            | "zmmword"
+            | "ptr"
+            | "near"
+            | "far"
+    )
+}
+
+fn memory_bracket_is_non_stack(operands: &[String], open_idx: usize) -> bool {
+    let first = &operands[open_idx];
+    if first.contains('[') && first.contains(']') {
+        let lower = first.to_ascii_lowercase();
+        if let (Some(l), Some(r)) = (lower.find('['), lower.rfind(']')) {
+            let inside = &lower[l + 1..r];
+            return !inside
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(is_stack_or_global_base_token);
+        }
+    }
+    let mut found_close = false;
+    let mut has_stack_or_global = false;
+    for tok in &operands[open_idx + 1..] {
+        if tok == "]" || tok.ends_with(']') {
+            found_close = true;
+            break;
+        }
+        if is_stack_or_global_base_token(tok) {
+            has_stack_or_global = true;
+        }
+    }
+    found_close && !has_stack_or_global
+}
+
+fn is_non_stack_memory_store(instruction: &crate::InstructionInfo) -> bool {
+    let mnemonic = instruction.mnemonic.trim().to_ascii_lowercase();
+    let base = mnemonic.strip_prefix("rep ").unwrap_or(&mnemonic);
+    let base = base.strip_prefix("repe ").unwrap_or(base);
+    let base = base.strip_prefix("repne ").unwrap_or(base);
+    if matches!(
+        base,
+        "movsb" | "movsw" | "movsq" | "stosb" | "stosw" | "stosd" | "stosq"
+    ) || (base == "movsd" && instruction.operands.is_empty())
+    {
+        return true;
+    }
+    let first_bracket = instruction
+        .operands
+        .iter()
+        .position(|op| op.contains('['));
+    // x86/x64 stores: destination memory operand comes first (optionally preceded
+    // by size qualifiers like `byte`/`dword`/`qword`/`ptr`).
+    if base.starts_with("mov") || base.starts_with("vmov") || base.starts_with("xchg") {
+        if let Some(open_idx) = first_bracket {
+            let dest_is_memory = instruction.operands[..open_idx]
+                .iter()
+                .all(|tok| is_x86_mem_qualifier(tok));
+            if dest_is_memory && memory_bracket_is_non_stack(&instruction.operands, open_idx) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // ARM/ARM64/RISC-V stores: memory operand is any non-stack `[...]` operand.
+    if matches!(
+        base,
+        "str"
+            | "strb"
+            | "strh"
+            | "stp"
+            | "stur"
+            | "sturb"
+            | "sturh"
+            | "stlr"
+            | "stlrb"
+            | "stlrh"
+            | "st1"
+            | "st2"
+            | "st3"
+            | "st4"
+            | "sb"
+            | "sh"
+            | "sw"
+            | "sd"
+    ) {
+        if let Some(open_idx) = first_bracket {
+            return memory_bracket_is_non_stack(&instruction.operands, open_idx);
+        }
+    }
+    false
+}
+
+/// Detect functions containing a CFG loop that performs non-stack memory
+/// writes (e.g., inline `memcpy`, pixel blenders, or codec/parser write loops
+/// that have no named `memcpy`/`malloc` call).
+fn has_inline_memory_write_loop(function: &FunctionInfo) -> bool {
+    let n = function.basic_blocks.len();
+    if n == 0 {
+        return false;
+    }
+    let addr_to_idx: FxHashMap<u64, usize> = function
+        .basic_blocks
+        .iter()
+        .enumerate()
+        .map(|(i, bb)| (bb.address, i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_loop = vec![false; n];
+    for (i, bb) in function.basic_blocks.iter().enumerate() {
+        for &target in &bb.edges {
+            if let Some(&j) = addr_to_idx.get(&target) {
+                if j == i {
+                    in_loop[i] = true;
+                }
+                adj[i].push(j);
+            }
+        }
+    }
+    // Iterative Tarjan SCC to mark all blocks in cycles of length >= 2.
+    let mut index_counter = 0usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index_counter;
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+        while let Some((v, edge_pos)) = call_stack.last_mut() {
+            let v = *v;
+            if *edge_pos < adj[v].len() {
+                let w = adj[v][*edge_pos];
+                *edge_pos += 1;
+                if indices[w] == usize::MAX {
+                    indices[w] = index_counter;
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v] {
+                    let mut component = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        component.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if component.len() > 1 {
+                        for node in component {
+                            in_loop[node] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    function
+        .basic_blocks
+        .iter()
+        .enumerate()
+        .any(|(i, bb)| in_loop[i] && bb.instructions.iter().any(is_non_stack_memory_store))
 }
 
 fn observe_instruction(facts: &mut SecurityFacts, evidence: &mut BTreeSet<String>, text: &str) {
@@ -656,35 +997,99 @@ fn direct_node(
                 .map(|label| format!("{direction}: {label}")),
         );
     }
-    let existing_memory_sink =
-        has_memory_call_sink(&after_instructions) || has_memory_call_sink(&before_instructions);
-    // An added unsigned bounds branch in a function with an existing memory
-    // sink is direct bounds-checking evidence even in stripped assembly.
+    let existing_memory_sink = has_memory_call_sink(&after_instructions)
+        || has_memory_call_sink(&before_instructions)
+        || has_inline_memory_write_loop(after)
+        || before.is_some_and(has_inline_memory_write_loop);
+    // An added or removed bounds/sign branch in a function with an existing
+    // memory sink is direct bounds-checking evidence even in stripped assembly.
     let added_bounds_branch = added_instructions
         .iter()
-        .any(|instruction| is_unsigned_bounds_branch(instruction));
+        .any(|instruction| is_bounds_or_sign_branch(instruction));
+    let removed_bounds_branch = removed_instructions
+        .iter()
+        .any(|instruction| is_bounds_or_sign_branch(instruction));
     if added_bounds_branch && existing_memory_sink {
         join_fact(&mut facts.numeric, 2);
-        evidence.insert("added unsigned bounds check in a function with a memory operation".into());
+        evidence.insert("added bounds/sign check in a function with a memory operation".into());
+    }
+    if removed_bounds_branch && existing_memory_sink {
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("removed bounds/sign check in a function with a memory operation".into());
+    }
+    // Changing signedness across the delta (signed <-> unsigned branch,
+    // sign-extend <-> zero-extend, signed <-> unsigned division or right shift)
+    // is direct integer-signedness evidence even without a named sink.
+    let signedness_branch_change = has_opposite_pair(
+        &removed_instructions,
+        &added_instructions,
+        is_signed_bounds_branch,
+        is_unsigned_bounds_branch,
+    );
+    let signedness_extend_change = has_opposite_pair(
+        &removed_instructions,
+        &added_instructions,
+        is_sign_extend_instruction,
+        is_zero_extend_instruction,
+    );
+    let signedness_arith_change = has_opposite_pair(
+        &removed_instructions,
+        &added_instructions,
+        is_signed_div_instruction,
+        is_unsigned_div_instruction,
+    ) || has_opposite_pair(
+        &removed_instructions,
+        &added_instructions,
+        is_arithmetic_shift_instruction,
+        is_logical_shift_instruction,
+    );
+    if signedness_branch_change {
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("changed comparison signedness (signed/unsigned branch)".into());
+    }
+    if signedness_extend_change {
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("changed integer signedness (sign/zero extension)".into());
+    }
+    if signedness_arith_change {
+        join_fact(&mut facts.numeric, 2);
+        evidence.insert("changed integer signedness (signed/unsigned arithmetic)".into());
     }
     let direct_facts = facts.clone();
-    // A bounds check added in front of an unchanged copy is the usual memory-
-    // safety fix, but the copy itself is not part of the delta. Record the
-    // existing sink as context only: the guard is not proven to dominate it.
-    if added_instructions
+    // A bounds check added or removed around an unchanged copy is a common
+    // memory-safety change, even when the copy itself is not part of the delta.
+    // Record the existing sink as context only: the guard is not proven to dominate it.
+    let added_guard = added_instructions
         .iter()
-        .any(|instruction| is_guard_instruction(instruction))
-        && existing_memory_sink
-    {
+        .any(|instruction| is_guard_instruction(instruction));
+    let removed_guard = removed_instructions
+        .iter()
+        .any(|instruction| is_guard_instruction(instruction));
+    if added_guard && existing_memory_sink {
         join_fact(&mut facts.memory, 1);
         evidence.insert("added guard in a function with an existing memory operation".into());
     }
+    if removed_guard && existing_memory_sink {
+        join_fact(&mut facts.memory, 1);
+        evidence.insert("removed guard in a function with an existing memory operation".into());
+    }
+    if (signedness_branch_change || signedness_extend_change || signedness_arith_change)
+        && existing_memory_sink
+    {
+        join_fact(&mut facts.memory, 1);
+        evidence.insert("changed integer signedness in a function with a memory operation".into());
+    }
     // Strings describe context, not verified operations or trust boundaries.
+    // Track string-delta facts separately from unchanged function names so a
+    // direct guard paired with newly added/removed auth-state strings can be
+    // distinguished from an unchanged security-sensitive function name.
+    let mut delta_string_facts = SecurityFacts::default();
     if !added_strings.is_empty() {
         let mut labels = BTreeSet::new();
         for string in &added_strings {
-            observe(&mut facts, &mut labels, string, 1);
+            observe(&mut delta_string_facts, &mut labels, string, 1);
         }
+        join_facts(&mut facts, &delta_string_facts);
         evidence.extend(
             labels
                 .into_iter()
@@ -694,8 +1099,9 @@ fn direct_node(
     if !removed_strings.is_empty() {
         let mut labels = BTreeSet::new();
         for string in removed_strings {
-            observe(&mut facts, &mut labels, string, 1);
+            observe(&mut delta_string_facts, &mut labels, string, 1);
         }
+        join_facts(&mut facts, &delta_string_facts);
         evidence.extend(
             labels
                 .into_iter()
@@ -725,6 +1131,8 @@ fn direct_node(
         address: after.address,
         facts,
         direct_facts,
+        delta_string_facts,
+        propagated_facts: SecurityFacts::default(),
         evidence,
         counter,
         neighbors: Vec::new(),
@@ -767,10 +1175,25 @@ fn transfer(source: &SecurityFacts, target: &mut SecurityFacts) -> bool {
     changed
 }
 
+fn join_facts(target: &mut SecurityFacts, source: &SecurityFacts) {
+    join_fact(&mut target.authentication, source.authentication);
+    join_fact(&mut target.protocol_state, source.protocol_state);
+    join_fact(&mut target.error_semantics, source.error_semantics);
+    join_fact(&mut target.external_input, source.external_input);
+    join_fact(&mut target.identity_authority, source.identity_authority);
+    join_fact(&mut target.capability, source.capability);
+    join_fact(&mut target.memory, source.memory);
+    join_fact(&mut target.numeric, source.numeric);
+    join_fact(&mut target.guard, source.guard);
+    join_fact(&mut target.cryptography, source.cryptography);
+    join_fact(&mut target.maintenance, source.maintenance);
+}
+
 fn score(
     facts: &SecurityFacts,
     direct: &SecurityFacts,
-    allow_propagated_pattern: bool,
+    delta_strings: &SecurityFacts,
+    propagated: &SecurityFacts,
 ) -> (SecurityRelevanceState, f64) {
     let present = |value: u8| value > 0;
     let auth_state = present(facts.authentication)
@@ -784,14 +1207,40 @@ fn score(
         && ((present(facts.numeric) && present(facts.external_input))
             || (direct.memory == 2 && direct.guard == 2)
             || (direct.numeric == 2 && direct.guard == 2));
-    let direct_auth_state =
-        direct.authentication == 2 || direct.protocol_state == 2 || direct.error_semantics == 2;
+    // A direct guard paired with newly added/removed auth-protocol-state
+    // strings (3 independent delta string dimensions) is strong auth-state
+    // patch evidence even when the patch does not introduce a new named call.
+    let delta_auth_string = present(delta_strings.authentication)
+        && present(delta_strings.protocol_state)
+        && (present(delta_strings.error_semantics)
+            || present(delta_strings.external_input)
+            || present(delta_strings.cryptography));
+    let direct_auth_state = direct.authentication == 2
+        || direct.protocol_state == 2
+        || direct.error_semantics == 2
+        || (direct.guard == 2 && delta_auth_string);
     let direct_authority =
         direct.identity_authority == 2 || direct.capability == 2 || direct.external_input == 2;
     let direct_memory = direct.memory == 2 || direct.numeric == 2 || direct.external_input == 2;
     let strong_auth_state = auth_state && direct_auth_state;
     let strong_authority = authority_capability && direct_authority;
     let strong_memory = memory_boundary && direct_memory;
+
+    // Pattern-specific propagation support: strictly monotone in both local
+    // and neighbor facts, and prevents unrelated neighbor dimensions from
+    // boosting an uninvolved local pattern.
+    let propagated_auth_state = auth_state
+        && (present(propagated.authentication)
+            || present(propagated.protocol_state)
+            || present(propagated.error_semantics));
+    let propagated_authority = authority_capability
+        && (present(propagated.identity_authority)
+            || present(propagated.capability)
+            || present(propagated.external_input));
+    let propagated_memory = memory_boundary
+        && (present(propagated.memory)
+            || present(propagated.numeric)
+            || present(propagated.external_input));
 
     // Linear base score is strictly monotone in all non-maintenance dimensions.
     let dimensions = [
@@ -816,17 +1265,20 @@ fn score(
         0.90
     } else if strong_memory {
         0.87
-    } else if allow_propagated_pattern && (auth_state || authority_capability || memory_boundary) {
+    } else if propagated_auth_state || propagated_authority || propagated_memory {
         linear.max(0.58)
     } else {
         linear
     };
     let positive = value >= 0.30;
-    let conflicting = positive && facts.maintenance == 2;
-    let state = if conflicting {
-        SecurityRelevanceState::Conflicting
-    } else if strong_auth_state || strong_authority || strong_memory {
+    let strong = strong_auth_state || strong_authority || strong_memory;
+    // Strong security patterns stay Strong even when the patch also touches
+    // logging/diagnostics (counter_evidence still notes the maintenance overlap),
+    // while weaker Possible matches with maintenance overlap become Conflicting.
+    let state = if strong {
         SecurityRelevanceState::Strong
+    } else if positive && facts.maintenance == 2 {
+        SecurityRelevanceState::Conflicting
     } else if positive {
         SecurityRelevanceState::Possible
     } else {
@@ -836,8 +1288,14 @@ fn score(
 }
 
 fn assessment(node: &Node) -> SecurityAssessment {
-    let (state, score_value) = score(&node.facts, &node.direct_facts, node.propagated);
-    let (_, direct_score) = score(&node.direct_facts, &node.direct_facts, false);
+    let empty = SecurityFacts::default();
+    let (state, score_value) = score(
+        &node.facts,
+        &node.direct_facts,
+        &node.delta_string_facts,
+        &node.propagated_facts,
+    );
+    let (_, direct_score) = score(&node.direct_facts, &node.direct_facts, &empty, &empty);
     let mut evidence: Vec<_> = node.evidence.iter().cloned().collect();
     if node.propagated {
         evidence.push("security context joined from a directly connected changed function".into());
@@ -920,8 +1378,9 @@ pub fn assess_diff(
             continue;
         }
         for &neighbor in &node.neighbors {
-            node.propagated |= transfer(&direct[neighbor], &mut node.facts);
+            node.propagated |= transfer(&direct[neighbor], &mut node.propagated_facts);
         }
+        join_facts(&mut node.facts, &node.propagated_facts);
     }
 
     let mut added = FxHashMap::default();
@@ -987,10 +1446,17 @@ mod tests {
             ("sql_statement", STATE),
             ("is_ready", CAPABILITY),
             ("freeze_state", MEMORY),
+            ("CPUID", IDENTITY),
+            ("PTHREAD_MUTEX", CAPABILITY),
+            ("bl\u{1f}ptrace", MAINTENANCE),
+            ("bl\u{1f}ktrace", MAINTENANCE),
+            ("bl\u{1f}rename", MAINTENANCE),
+            ("assigned_value", NUMERIC),
+            ("designed_for", NUMERIC),
         ] {
             assert!(!contains_any(text, vocab), "unexpected match for {text}");
         }
-        // Genuine snake_case, CamelCase, and prefixed terms must match.
+        // Genuine snake_case, CamelCase, acronym+Word, and prefixed terms must match.
         for (text, vocab) in [
             ("bl\u{1f}_read", CAPABILITY),
             ("bl\u{1f}_getuid", IDENTITY),
@@ -1000,11 +1466,21 @@ mod tests {
             ("copy_record", CAPABILITY),
             ("copyright 2026", MAINTENANCE),
             ("free_buffer", MEMORY),
+            ("already_freed", MEMORY),
+            ("use_after_freed", MEMORY),
             ("SaveAdvertisedAuthTypes", AUTH),
             ("SendRSAResponse", CRYPTO),
             ("HandleViewerAuthenticationMessages", AUTH),
             ("CreateFileW", CAPABILITY),
             ("ExFreePool", MEMORY),
+            ("HTTPAuth", AUTH),
+            ("SSLFree", MEMORY),
+            ("XMLFile", CAPABILITY),
+            ("TLSState", STATE),
+            ("LogTraceEvent", MAINTENANCE),
+            ("signed_len", NUMERIC),
+            ("isSigned", NUMERIC),
+            ("unsigned_index", NUMERIC),
         ] {
             assert!(contains_any(text, vocab), "expected match for {text}");
         }
@@ -1303,6 +1779,24 @@ mod tests {
         let mut matches = vec![changed(&before, &after)];
         assess_diff(&[before], &[after], &mut matches);
         assert!(matches[0].security.evidence.iter().any(|v| v.ends_with("maintenance-only vocabulary")));
+
+        // A Strong security patch that also adds logging stays Strong (not hidden
+        // from Security: strong) while retaining maintenance counter-evidence.
+        let before = function(1, "HandleAuthTypeMessage", &[("mov", "x0")], &[]);
+        let after = function(
+            2,
+            "HandleAuthTypeMessage",
+            &[("mov", "x0"), ("cmp", "auth_state"), ("bl", "debug_logger")],
+            &["selected authentication type was not advertised by server"],
+        );
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(matches[0]
+            .security
+            .counter_evidence
+            .iter()
+            .any(|v| v.contains("maintenance")));
     }
 
     #[test]
@@ -1417,8 +1911,13 @@ mod tests {
             capability: 2,
             ..Default::default()
         };
-        let (_, plain) = score(&direct, &direct, false);
-        let (_, propagated) = score(&direct, &direct, true);
+        let empty = SecurityFacts::default();
+        let prop = SecurityFacts {
+            authentication: 1,
+            ..Default::default()
+        };
+        let (_, plain) = score(&direct, &direct, &empty, &empty);
+        let (_, propagated) = score(&direct, &direct, &empty, &prop);
         assert!(
             propagated >= plain,
             "propagated ({propagated}) must not be less than plain ({plain})"
@@ -1426,8 +1925,292 @@ mod tests {
         // Joining additional positive facts must never reduce score.
         let mut richer = direct.clone();
         richer.external_input = 2;
-        let (_, richer_score) = score(&richer, &richer, true);
+        let (_, richer_score) = score(&richer, &richer, &empty, &prop);
         assert!(richer_score >= propagated);
+    }
+
+    #[test]
+    fn guard_plus_added_auth_state_strings_is_strong_without_named_callee() {
+        let before = function(1, "HandleViewerAuthenticationMessages", &[("mov", "x0")], &[]);
+        let after = function(
+            2,
+            "HandleViewerAuthenticationMessages",
+            &[("mov", "x0"), ("cmp", "w8, #0"), ("b.ne", "0x2010")],
+            &["selected authentication type was not advertised by server"],
+        );
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(matches[0].security.score >= 0.9);
+    }
+
+    #[test]
+    fn inline_memory_write_loop_with_bounds_check_is_strong_without_memcpy_call() {
+        use crate::types::BasicBlockInfo;
+
+        // Binary Ninja splits x86 memory operands into individual tokens.
+        let store_insn = InstructionInfo {
+            mnemonic: "mov".into(),
+            operands: vec![
+                "dword".into(),
+                "[".into(),
+                "rcx".into(),
+                "+".into(),
+                "rax".into(),
+                "*".into(),
+                "4".into(),
+                "]".into(),
+                "edx".into(),
+            ],
+            ..Default::default()
+        };
+        let stack_insn = InstructionInfo {
+            mnemonic: "mov".into(),
+            operands: vec![
+                "dword".into(),
+                "[".into(),
+                "rsp".into(),
+                "+".into(),
+                "0x10".into(),
+                "]".into(),
+                "edx".into(),
+            ],
+            ..Default::default()
+        };
+        let loop_block = BasicBlockInfo {
+            address: 0x1010,
+            edges: vec![0x1010],
+            instructions: vec![store_insn.clone()],
+            instruction_count: 1,
+            ..Default::default()
+        };
+        let before = FunctionInfo {
+            address: 0x1000,
+            name: "Blend_sRGB_24_Fast".into(),
+            basic_blocks: vec![loop_block.clone()],
+            instructions: vec![store_insn.clone()],
+            ..Default::default()
+        };
+        let mut after = before.clone();
+        after.address = 0x2000;
+        after.instructions.push(InstructionInfo {
+            mnemonic: "cmp".into(),
+            operands: vec!["r8d".into(), "0".into()],
+            ..Default::default()
+        });
+        after.instructions.push(InstructionInfo {
+            mnemonic: "jle".into(),
+            operands: vec!["0x2040".into()],
+            ..Default::default()
+        });
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert_eq!(matches[0].security.facts.numeric, 2);
+        assert_eq!(matches[0].security.facts.memory, 1);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+
+        // Negative control: stack-only loop must not be treated as a buffer write sink.
+        let stack_before = FunctionInfo {
+            address: 0x3000,
+            name: "stack_counter".into(),
+            basic_blocks: vec![BasicBlockInfo {
+                address: 0x3010,
+                edges: vec![0x3010],
+                instructions: vec![stack_insn.clone()],
+                instruction_count: 1,
+                ..Default::default()
+            }],
+            instructions: vec![stack_insn],
+            ..Default::default()
+        };
+        let mut stack_after = stack_before.clone();
+        stack_after.address = 0x4000;
+        stack_after.instructions.push(InstructionInfo {
+            mnemonic: "jle".into(),
+            operands: vec!["0x4040".into()],
+            ..Default::default()
+        });
+        let mut stack_matches = vec![changed(&stack_before, &stack_after)];
+        assess_diff(&[stack_before], &[stack_after], &mut stack_matches);
+        assert_eq!(stack_matches[0].security.facts.memory, 0);
+        assert_eq!(stack_matches[0].security.state, SecurityRelevanceState::Unknown);
+    }
+
+    #[test]
+    fn propagation_is_monotone_and_pattern_specific() {
+        // Adding local string context that overlaps a neighbor's propagated
+        // fact must never reduce the node's score.
+        let old_neighbor = function(1, "helper", &[("mov", "x0")], &[]);
+        let mut neighbor = function(11, "helper", &[("mov", "x0"), ("bl", "next_state")], &[]);
+        neighbor.callers = vec![12];
+
+        let old_caller = function(2, "caller", &[("mov", "x0")], &[]);
+        let mut caller_less = function(
+            12,
+            "caller",
+            &[("mov", "x0"), ("cbz", "x0"), ("bl", "create_file")],
+            &["auth failed"],
+        );
+        caller_less.callees = vec![11];
+
+        let mut caller_more = caller_less.clone();
+        caller_more.strings.push("protocol state".into());
+
+        let mut m_less = vec![
+            changed(&old_neighbor, &neighbor),
+            changed(&old_caller, &caller_less),
+        ];
+        assess_diff(
+            &[old_neighbor.clone(), old_caller.clone()],
+            &[neighbor.clone(), caller_less],
+            &mut m_less,
+        );
+
+        let mut m_more = vec![
+            changed(&old_neighbor, &neighbor),
+            changed(&old_caller, &caller_more),
+        ];
+        assess_diff(&[old_neighbor, old_caller], &[neighbor, caller_more], &mut m_more);
+
+        assert!(m_less[1].security.propagated);
+        assert!(m_more[1].security.propagated);
+        assert!(
+            m_more[1].security.score >= m_less[1].security.score,
+            "adding local context dropped score {} -> {}",
+            m_less[1].security.score,
+            m_more[1].security.score
+        );
+
+        // An unrelated neighbor fact (cryptography) must not boost a local
+        // auth_state pattern to the 0.58 propagated-pattern floor.
+        let old_crypto = function(3, "crypto_helper", &[("mov", "x0")], &[]);
+        let mut crypto_neighbor =
+            function(13, "crypto_helper", &[("mov", "x0"), ("bl", "aes_encrypt")], &[]);
+        crypto_neighbor.callers = vec![14];
+        let old_local = function(4, "local_caller", &[("mov", "x0")], &[]);
+        let mut local_caller = function(
+            14,
+            "local_caller",
+            &[("mov", "x0"), ("cbz", "x0"), ("bl", "create_file")],
+            &["auth state"],
+        );
+        local_caller.callees = vec![13];
+        let mut m_unrelated = vec![
+            changed(&old_crypto, &crypto_neighbor),
+            changed(&old_local, &local_caller),
+        ];
+        assess_diff(
+            &[old_crypto, old_local],
+            &[crypto_neighbor, local_caller],
+            &mut m_unrelated,
+        );
+        assert!(m_unrelated[1].security.propagated);
+        assert!(
+            m_unrelated[1].security.score < 0.58,
+            "unrelated crypto neighbor should not boost auth_state to 0.58 (got {})",
+            m_unrelated[1].security.score
+        );
+    }
+
+    #[test]
+    fn signed_and_removed_bounds_checks_on_memcpy_are_strong() {
+        // Added signed negative-length check before existing memcpy.
+        let mut before = function(1, "sub_1000", &[("bl", "___memcpy_chk"), ("ret", "")], &[]);
+        before.instructions[0].operand_types = vec![67];
+        let mut after = function(
+            2,
+            "sub_2000",
+            &[
+                ("cmp", "w2, #0"),
+                ("b.lt", "0x2010"),
+                ("bl", "___memcpy_chk"),
+                ("ret", ""),
+            ],
+            &[],
+        );
+        after.instructions[2].operand_types = vec![67];
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before.clone()], &[after.clone()], &mut matches);
+        assert_eq!(matches[0].security.facts.numeric, 2);
+        assert_eq!(matches[0].security.facts.memory, 1);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+
+        // Removed bounds check (regression) around existing memcpy.
+        let mut rev_matches = vec![changed(&after, &before)];
+        assess_diff(&[after], &[before], &mut rev_matches);
+        assert_eq!(rev_matches[0].security.facts.numeric, 2);
+        assert_eq!(rev_matches[0].security.facts.memory, 1);
+        assert_eq!(rev_matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(rev_matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|s| s.starts_with("removed bounds/sign check")));
+    }
+
+    #[test]
+    fn signedness_changes_set_direct_numeric_evidence() {
+        // Signed branch -> unsigned branch (e.g. `int` -> `size_t` bounds check)
+        // in a stripped function with a memcpy sink.
+        let mut before = function(
+            1,
+            "sub_1000",
+            &[
+                ("cmp", "eax, 0x40"),
+                ("jle", "0x1010"),
+                ("call", "memcpy"),
+                ("ret", ""),
+            ],
+            &[],
+        );
+        before.instructions[2].operand_types = vec![67];
+        let mut after = function(
+            2,
+            "sub_2000",
+            &[
+                ("cmp", "eax, 0x40"),
+                ("jbe", "0x2010"),
+                ("call", "memcpy"),
+                ("ret", ""),
+            ],
+            &[],
+        );
+        after.instructions[2].operand_types = vec![67];
+        let mut matches = vec![changed(&before, &after)];
+        assess_diff(&[before], &[after], &mut matches);
+        assert_eq!(matches[0].security.facts.numeric, 2);
+        assert_eq!(matches[0].security.facts.guard, 2);
+        assert_eq!(matches[0].security.facts.memory, 1);
+        assert_eq!(matches[0].security.state, SecurityRelevanceState::Strong);
+        assert!(matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|s| s.contains("comparison signedness")));
+
+        // Sign-extension -> zero-extension (`movsx` -> `movzx`) without a named sink.
+        let before_ext = function(3, "sub_3000", &[("movsx", "rax, ecx"), ("ret", "")], &[]);
+        let after_ext = function(4, "sub_4000", &[("movzx", "eax, cx"), ("ret", "")], &[]);
+        let mut ext_matches = vec![changed(&before_ext, &after_ext)];
+        assess_diff(&[before_ext], &[after_ext], &mut ext_matches);
+        assert_eq!(ext_matches[0].security.facts.numeric, 2);
+        assert!(ext_matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|s| s.contains("sign/zero extension")));
+
+        // Signed shift -> unsigned shift (`sar` -> `shr`).
+        let before_sh = function(5, "sub_5000", &[("sar", "eax, 2"), ("ret", "")], &[]);
+        let after_sh = function(6, "sub_6000", &[("shr", "eax, 2"), ("ret", "")], &[]);
+        let mut sh_matches = vec![changed(&before_sh, &after_sh)];
+        assess_diff(&[before_sh], &[after_sh], &mut sh_matches);
+        assert_eq!(sh_matches[0].security.facts.numeric, 2);
+        assert!(sh_matches[0]
+            .security
+            .evidence
+            .iter()
+            .any(|s| s.contains("signed/unsigned arithmetic")));
     }
 
     #[test]

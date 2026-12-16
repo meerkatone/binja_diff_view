@@ -16,9 +16,11 @@ Binja Diff View is a native C++ UI plugin with a bundled Rust matching engine.
 It is intended for a **view-only community catalog listing**, with manual
 installation from [GitHub releases](https://github.com/meerkatone/binja_diff_view/releases).
 
-The **v0.1.14 macOS Apple Silicon** package was built for **Binary Ninja
-6.1.11332 development**, **core ABI 199**, **UI ABI 23**, and **Qt 6.11.1**.
-See the [v0.1.14 release notes](docs/releases/v0.1.14.md) for validation details.
+The **v0.1.15 macOS Apple Silicon** package was built for **Binary Ninja
+6.1.11338 development**, **core ABI 199**, **UI ABI 23**, and **Qt 6.11.1**.
+See the [v0.1.15 release notes](docs/releases/v0.1.15.md) for validation details.
+The [v0.1.14 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.14)
+remains available for build 11332 with core ABI 199 and UI ABI 23.
 The [v0.1.13 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.13)
 and [v0.1.12 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.12)
 remain available for build 11278 with core ABI 198 and UI ABI 23.
@@ -44,7 +46,7 @@ minimum build number does not guarantee that a prebuilt library works with
 every newer build; the native core ABI, UI ABI, and Qt version must match.
 
 1. Download the macOS ARM64 archive and `SHA256SUMS.txt` from the
-   [v0.1.14 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.14).
+   [v0.1.15 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.15).
 2. In the download directory, check its checksum:
 
    ```sh
@@ -141,17 +143,15 @@ evidence rather than a verdict. Similarity includes instruction order and operan
 but does not prove semantic equivalence. Confidence is a heuristic method score,
 not a calibrated probability. Ambiguous inferred pairs are capped at 50%.
 
-Match schema 27 reserves unique exact/name anchors before assigning uncertain
-pairs (excluding incoming caller count from `Exact` so added call sites do not
-demote unchanged callees). Multi-pass call-graph propagation drills down from
-binding anchors and high-confidence matches, and a function that is the only
-unmatched neighbor of agreeing binding anchors is paired even when a patch has
-rewritten most of its body. `Structural` matches require non-trivial
-instruction/block overlap, preventing cross-architecture or unrelated-CFG false
-positives. Tentative neighborhood correspondences help rank candidates via
-Laplace-smoothed scoring but never reserve endpoints or establish binding
-identity. Rare shared strings and named/imported callees help retrieve and score
-candidates across builds. The first comparison of a database requests each
+Match schema 28 retains schema 27's unique exact/name anchor reservation
+(excluding incoming caller count from `Exact` so added call sites do not
+demote unchanged callees), multi-pass call-graph propagation, structurally-forced
+unique neighbor pairing, non-trivial `Structural` overlap, and Laplace-smoothed
+neighborhood ranking, while updating the security-triage lattice for strictly
+monotone pattern-specific propagation, signed and removed bounds checks,
+signedness conversions, inline memory-write loop sinks, direct-guard plus
+auth-state string deltas, and preserving `Strong` results under logging churn.
+The first comparison of a database requests each
 function's analysis, because Binary Ninja restores functions lazily and an
 unvisited function otherwise renders without symbols. Older saved extractions
 and match results are recomputed under these rules. See the
