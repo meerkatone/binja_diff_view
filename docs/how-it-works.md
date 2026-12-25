@@ -178,20 +178,21 @@ same binary in one family.
 
 The Personal Dev build owns the native plugin and corpus UI. Its build keeps the
 normal `binja_diff_view` target and may refresh the installed development
-plugin.
+plugin. Starting with `6.1.11379-dev`, Binary Ninja Personal (Non-Commercial)
+also supports headless execution (subject to its one-running-instance limit).
 
-The older Commercial Dev build is a licensed automated headless backend. CMake
-configures it with `BINJA_DIFF_BUILD_UI_PLUGIN=OFF`, so it builds the models,
-persistence code, Rust engine, fixtures, and native Binary Ninja integration
-test without building or installing the UI plugin. This also avoids treating
-the Commercial build's older bundled Qt UI version as a supported plugin
-runtime.
+A separate headless build (`BINJA_DIFF_BUILD_UI_PLUGIN=OFF`, against Personal
+`6.1.11379-dev`+, Commercial, or Ultimate) builds the models, persistence code,
+Rust engine, fixtures, and native Binary Ninja integration test without
+building or installing the UI plugin. This avoids refreshing the live UI plugin
+during test runs and avoids treating an older bundled Qt runtime as a supported
+plugin target.
 
-The Commercial suite validates deterministic corpus models, manifest and export
-round trips, Rust matching, whole-binary matching, MLIL block extraction,
-symbol-port undo and redo, cache persistence, and BNDB reopening. It loads only
-bundled Binary Ninja plugins, so a Personal plugin compiled for another core ABI
-cannot enter the headless process.
+The headless integration suite validates deterministic corpus models, manifest
+and export round trips, Rust matching, whole-binary matching, MLIL block
+extraction, symbol-port undo and redo, cache persistence, and BNDB reopening.
+It loads only bundled Binary Ninja plugins, so a user plugin compiled for
+another core ABI cannot enter the headless process.
 
 ## Runtime layout
 

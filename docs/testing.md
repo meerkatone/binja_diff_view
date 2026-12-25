@@ -55,7 +55,7 @@ mismatched artifacts.
 The work-gate test checks same-key exclusion, progress on other keys, cancellation
 while an owner remains active, exception recovery, lease ownership and bounded
 tracking metadata. Eight concurrent cache requests must perform their work once
-and return the same object. Commercial integration separately exercises four
+and return the same object. Headless integration separately exercises four
 simultaneous requests through the real whole-binary matching path.
 
 The corpus-metric tests check one-sided filtering, unmatched denominators, exact
@@ -202,18 +202,24 @@ build as A. In 0.1.8, the CVE fix functions `_do_SOCKS5` and
 changes by similarity and security state; do not expect a `Cosmetic` label.
 `docs/history.md` records the measured counts.
 
-Use a separate build against Binary Ninja Commercial and its matching API.
-Personal does not support headless execution; use it for desktop validation.
+Use a headless integration build against any headless-capable Binary Ninja
+installation and its matching API. Binary Ninja Personal (Non-Commercial)
+supports headless execution starting in development build `6.1.11379`; older
+Personal builds do not and still require Commercial or Ultimate. Because
+Non-Commercial licenses allow only one running instance at a time, close the
+Binary Ninja GUI before running headless tests against a Personal install.
 
 ```sh
-cmake -S . -B build-commercial-headless \
+cmake -S . -B build-headless \
   -DBINJA_DIFF_BUILD_UI_PLUGIN=OFF \
-  -DBINJA_DIFF_RUN_INTEGRATION_TESTS=ON \
-  -DBN_INSTALL_DIR="/path/to/Binary Ninja Commercial" \
-  -DBN_API_PATH="/path/to/matching/binaryninja-api"
-cmake --build build-commercial-headless --target binja_diff_symbol_patch_integration_tests
-ctest --test-dir build-commercial-headless -L integration --output-on-failure
+  -DBINJA_DIFF_RUN_INTEGRATION_TESTS=ON
+cmake --build build-headless --target binja_diff_symbol_patch_integration_tests
+ctest --test-dir build-headless -L integration --output-on-failure
 ```
+
+Pass `-DBN_INSTALL_DIR="/path/to/Binary Ninja"` (and `-DBN_API_PATH="/path/to/matching/binaryninja-api"`
+when not using macOS `Info.plist` auto-selection) to target another installation
+such as Commercial.
 
 This builds the required memcpy fixtures and runs their symbol check plus the
 Binary Ninja integration test. An unchanged local helper supplies the automatic
@@ -227,13 +233,13 @@ This does not establish automatic discovery of the changed wrapper.
 The target fixture is compiled without debug information and stripped, so debug
 imports cannot restore the names being tested. The executable takes the
 reference, stripped target, unstripped target, and output BNDB as its four
-arguments. A missing Commercial headless license reports a skip; that is not a
+arguments. A missing headless license reports a skip; that is not a
 successful integration validation. Use a focused GUI check for rendering changes.
 
 Return to the default selection afterward:
 
 ```sh
-cmake -S . -B build-commercial-headless -DBINJA_DIFF_RUN_INTEGRATION_TESTS=OFF
+cmake -S . -B build-headless -DBINJA_DIFF_RUN_INTEGRATION_TESTS=OFF
 ```
 
 ## Saved-input replays and performance

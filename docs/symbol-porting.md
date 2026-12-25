@@ -55,19 +55,22 @@ Both variants also contain an unchanged local `symbol_port_fixture` helper for
 automatic matching and symbol-transfer validation. The target has no debug
 information that could restore stripped names.
 
-Use the separate Commercial headless build described in [Testing](testing.md):
+Use the headless integration build described in [Testing](testing.md) (supported
+on Binary Ninja Personal `6.1.11379-dev`+ as well as Commercial/Ultimate):
 
 ```sh
-cmake --build build-commercial-headless --target binja_diff_symbol_patch_integration_tests
-ctest --test-dir build-commercial-headless -L integration --output-on-failure
+cmake --build build-headless --target binja_diff_symbol_patch_integration_tests
+ctest --test-dir build-headless -L integration --output-on-failure
 ```
 
-The fixture test verifies the symbol difference. Commercial headless integration
+The fixture test verifies the symbol difference. Headless integration
 matches and ports the unchanged helper, checks undo/redo and BNDB persistence,
 and compares the changed wrapper's MLIL. Signature setup uses an explicit Manual
 fixture correspondence when the changed wrapper is unmatched automatically;
 that case is reported in the log. Reference-string evidence is checked
-independently of matching. Personal is used for GUI validation, not headless.
+independently of matching. On Non-Commercial licenses, close the GUI before
+running headless integration tests because only one Binary Ninja instance may
+run at a time.
 
 ## Troubleshooting
 
