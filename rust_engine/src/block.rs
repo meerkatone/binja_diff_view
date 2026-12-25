@@ -127,6 +127,7 @@ pub struct BlockLineDiff {
 struct Prep {
     canon_lines: Vec<String>,
     line_counts: Option<FxHashMap<u64, usize>>,
+    canon_hash: u64,
     canon_key: String,
     text_key: String,
     succs: Vec<usize>,
@@ -160,6 +161,7 @@ fn prepare(
                 .map(|l| canonical_line(l, rename_map, addr_map, variable_map))
                 .collect();
             let canon_key = canon_lines.join("\n");
+            let canon_hash = line_hash(&canon_key);
             let text_key = b
                 .lines
                 .iter()
@@ -173,6 +175,7 @@ fn prepare(
                 Prep {
                     canon_lines,
                     line_counts: None,
+                    canon_hash,
                     canon_key,
                     text_key,
                     succs: b.successors.clone(),
@@ -243,9 +246,15 @@ fn cached_line_similarity(
     a: usize,
     b: usize,
 ) -> f64 {
-    *cache
-        .entry((a, b))
-        .or_insert_with(|| line_similarity(&prep_a[&a].canon_lines, &prep_b[&b].canon_lines))
+    *cache.entry((a, b)).or_insert_with(|| {
+        let pa = &prep_a[&a];
+        let pb = &prep_b[&b];
+        if pa.canon_hash == pb.canon_hash && pa.canon_key == pb.canon_key {
+            1.0
+        } else {
+            line_similarity(&pa.canon_lines, &pb.canon_lines)
+        }
+    })
 }
 
 fn status_of(pa: &Prep, pb: &Prep) -> BlockStatus {
@@ -445,30 +454,63 @@ pub fn block_diff(req: &BlockDiffRequest) -> BlockDiff {
         pairs.extend(accepted);
     }
 
-    // 3. Global fallback over all remaining cross-pairs.
-    let mut candidates: Vec<(f64, usize, usize)> = Vec::new();
-    for &a in &ids_a {
-        if matched_a.contains(&a) {
-            continue;
-        }
-        for &b in &ids_b {
-            if matched_b.contains(&b) {
-                continue;
-            }
-            let sim = if let Some(&cached) = similarity_cache.get(&(a, b)) {
-                cached
-            } else {
-                if maximum_line_similarity(&prep_a[&a], &prep_b[&b]) < req.threshold {
+    // 3. Global fallback over all remaining cross-pairs. Parallelize when the
+    //    unmatched cross-product is large.
+    let rem_a: Vec<usize> = ids_a
+        .iter()
+        .copied()
+        .filter(|a| !matched_a.contains(a))
+        .collect();
+    let rem_b: Vec<usize> = ids_b
+        .iter()
+        .copied()
+        .filter(|b| !matched_b.contains(b))
+        .collect();
+    let candidates: Vec<(f64, usize, usize)> = if rem_a.len().saturating_mul(rem_b.len()) >= 256 {
+        rem_a
+            .par_iter()
+            .flat_map_iter(|&a| {
+                let pa = &prep_a[&a];
+                let prep_b = &prep_b;
+                let similarity_cache = &similarity_cache;
+                let threshold = req.threshold;
+                rem_b.iter().filter_map(move |&b| {
+                    let sim = if let Some(&cached) = similarity_cache.get(&(a, b)) {
+                        cached
+                    } else {
+                        let pb = &prep_b[&b];
+                        if pa.canon_hash == pb.canon_hash && pa.canon_key == pb.canon_key {
+                            1.0
+                        } else if maximum_line_similarity(pa, pb) < threshold {
+                            return None;
+                        } else {
+                            line_similarity(&pa.canon_lines, &pb.canon_lines)
+                        }
+                    };
+                    (sim >= threshold).then_some((sim, a, b))
+                })
+            })
+            .collect()
+    } else {
+        let mut out = Vec::new();
+        for &a in &rem_a {
+            for &b in &rem_b {
+                let sim = if let Some(&cached) = similarity_cache.get(&(a, b)) {
+                    cached
+                } else {
+                    if maximum_line_similarity(&prep_a[&a], &prep_b[&b]) < req.threshold {
+                        continue;
+                    }
+                    cached_line_similarity(&mut similarity_cache, &prep_a, &prep_b, a, b)
+                };
+                if sim < req.threshold {
                     continue;
                 }
-                cached_line_similarity(&mut similarity_cache, &prep_a, &prep_b, a, b)
-            };
-            if sim < req.threshold {
-                continue;
+                out.push((sim, a, b));
             }
-            candidates.push((sim, a, b));
         }
-    }
+        out
+    };
     pairs.extend(greedy_assign(
         candidates,
         &mut matched_a,

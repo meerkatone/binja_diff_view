@@ -471,38 +471,46 @@ enum Aligned {
 /// Choosing the smallest split on ties mirrors the full matrix backtracker's
 /// preference for advancing A when the two remaining LCS lengths are equal.
 fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
-    fn prefix_lengths<T: Eq>(a: &[T], b: &[T]) -> Vec<u32> {
-        let mut previous = vec![0u32; b.len() + 1];
-        let mut current = vec![0u32; b.len() + 1];
+    fn prefix_lengths<T: Eq>(a: &[T], b: &[T], out: &mut Vec<u32>, scratch: &mut Vec<u32>) {
+        out.clear();
+        out.resize(b.len() + 1, 0);
+        scratch.clear();
+        scratch.resize(b.len() + 1, 0);
         for left in a {
+            scratch[0] = 0;
             for (j, right) in b.iter().enumerate() {
-                current[j + 1] = if left == right {
-                    previous[j] + 1
+                scratch[j + 1] = if left == right {
+                    out[j] + 1
                 } else {
-                    previous[j + 1].max(current[j])
+                    out[j + 1].max(scratch[j])
                 };
             }
-            std::mem::swap(&mut previous, &mut current);
-            current.fill(0);
+            std::mem::swap(out, scratch);
         }
-        previous
     }
 
-    fn suffix_lengths<T: Eq>(a: &[T], b: &[T]) -> Vec<u32> {
-        let mut previous = vec![0u32; b.len() + 1];
-        let mut current = vec![0u32; b.len() + 1];
+    fn suffix_lengths<T: Eq>(a: &[T], b: &[T], out: &mut Vec<u32>, scratch: &mut Vec<u32>) {
+        out.clear();
+        out.resize(b.len() + 1, 0);
+        scratch.clear();
+        scratch.resize(b.len() + 1, 0);
         for left in a.iter().rev() {
+            scratch[b.len()] = 0;
             for j in (0..b.len()).rev() {
-                current[j] = if left == &b[j] {
-                    previous[j + 1] + 1
+                scratch[j] = if left == &b[j] {
+                    out[j + 1] + 1
                 } else {
-                    previous[j].max(current[j + 1])
+                    out[j].max(scratch[j + 1])
                 };
             }
-            std::mem::swap(&mut previous, &mut current);
-            current.fill(0);
+            std::mem::swap(out, scratch);
         }
-        previous
+    }
+
+    struct Buffers {
+        left: Vec<u32>,
+        right: Vec<u32>,
+        scratch: Vec<u32>,
     }
 
     fn recurse<T: Eq>(
@@ -510,6 +518,7 @@ fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
         b: &[T],
         offset_a: usize,
         offset_b: usize,
+        bufs: &mut Buffers,
         out: &mut Vec<(usize, usize)>,
     ) {
         // Consume any leading matching prefix immediately: the full-matrix
@@ -534,32 +543,35 @@ fn linear_memory_lcs_matches<T: Eq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
         }
 
         let middle = a.len() / 2;
-        let (split, best_len) = {
-            let left = prefix_lengths(&a[..middle], b);
-            let right = suffix_lengths(&a[middle..], b);
-            let best_j = (0..=b.len())
-                .max_by_key(|&j| (left[j] + right[j], std::cmp::Reverse(j)))
-                .unwrap_or(0);
-            (best_j, left[best_j] + right[best_j])
-        };
+        prefix_lengths(&a[..middle], b, &mut bufs.left, &mut bufs.scratch);
+        suffix_lengths(&a[middle..], b, &mut bufs.right, &mut bufs.scratch);
+        let best_j = (0..=b.len())
+            .max_by_key(|&j| (bufs.left[j] + bufs.right[j], std::cmp::Reverse(j)))
+            .unwrap_or(0);
+        let best_len = bufs.left[best_j] + bufs.right[best_j];
         if best_len == 0 {
             return;
         }
-        // Release both rows before descending. When split stays at zero (for
-        // example, unrelated inputs), retaining them in every parent frame
-        // would use O(b * log(a)) auxiliary memory instead of O(b).
-        recurse(&a[..middle], &b[..split], offset_a, offset_b, out);
+        // Buffers are reused across recursive calls so auxiliary memory stays
+        // strictly O(b) with zero per-split heap allocations.
+        recurse(&a[..middle], &b[..best_j], offset_a, offset_b, bufs, out);
         recurse(
             &a[middle..],
-            &b[split..],
+            &b[best_j..],
             offset_a + middle,
-            offset_b + split,
+            offset_b + best_j,
+            bufs,
             out,
         );
     }
 
+    let mut bufs = Buffers {
+        left: Vec::new(),
+        right: Vec::new(),
+        scratch: Vec::new(),
+    };
     let mut out = Vec::with_capacity(a.len().min(b.len()));
-    recurse(a, b, 0, 0, &mut out);
+    recurse(a, b, 0, 0, &mut bufs, &mut out);
     out
 }
 
@@ -1050,13 +1062,16 @@ fn token_spans_with_maps(
         };
         return (spans(&ta, &matched_a), spans(&tb, &matched_b));
     }
-    let mut dp = vec![vec![0usize; nb + 1]; na + 1];
+    let cols = nb + 1;
+    let mut dp = vec![0u32; (na + 1) * cols];
     for i in (0..na).rev() {
+        let row = i * cols;
+        let next_row = (i + 1) * cols;
         for j in (0..nb).rev() {
-            dp[i][j] = if ta[i].1 == tb[j].1 {
-                dp[i + 1][j + 1] + 1
+            dp[row + j] = if ta[i].1 == tb[j].1 {
+                dp[next_row + j + 1] + 1
             } else {
-                dp[i + 1][j].max(dp[i][j + 1])
+                dp[next_row + j].max(dp[row + j + 1])
             };
         }
     }
@@ -1076,7 +1091,7 @@ fn token_spans_with_maps(
             });
             i += 1;
             j += 1;
-        } else if dp[i + 1][j] >= dp[i][j + 1] {
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
             // Don't emphasize whitespace/punctuation-only tokens (empty canonical).
             sa.push(TokenSpan {
                 text: ta[i].0.text.clone(),

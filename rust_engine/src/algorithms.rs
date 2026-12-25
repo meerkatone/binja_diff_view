@@ -9,45 +9,76 @@ use std::hash::{Hash, Hasher};
 pub struct DiffAlgorithms;
 
 /// Immutable features reused while a function participates in many candidate
-/// comparisons. Building these histograms and sets once avoids repeatedly
-/// walking the same instruction and block vectors in every matching phase.
+/// comparisons. Compact sorted vectors replace per-function hash maps so
+/// pairwise comparisons stream sequentially through L1 cache with zero hashing
+/// and ~40-60% less retained memory.
 pub(crate) struct FunctionFeatures {
-    bb_mnemonic_counts: FxHashMap<u64, usize>,
-    instruction_content_counts: FxHashMap<u64, usize>,
-    instruction_pairs: FxHashMap<(u64, u64), usize>,
-    instruction_sequence: Vec<u64>,
-    topology_nodes: FxHashMap<u64, usize>,
-    topology_edges: FxHashMap<(u64, u64), usize>,
+    bb_mnemonic_counts: Vec<(u64, u32)>,
+    instruction_content_counts: Vec<(u64, u32)>,
+    /// Populated only when the function calls a non-generated internal
+    /// CodeSymbolToken: holds instruction counts with internal call symbol
+    /// operands normalized to `<address>`, avoiding false penalties when
+    /// comparing a symbolized binary against a stripped binary.
+    stripped_call_content_counts: Vec<(u64, u32)>,
+    instruction_pairs: Vec<((u64, u64), u32)>,
+    stripped_call_pairs: Vec<((u64, u64), u32)>,
+    mnemonic_counts: Vec<(u64, u32)>,
+    instruction_count: usize,
+    pair_count: usize,
+    topology_nodes_r0: Vec<(u64, u32)>,
+    topology_nodes_r1: Vec<(u64, u32)>,
+    topology_edges_r0: Vec<((u64, u64), u32)>,
+    topology_edges_r1: Vec<((u64, u64), u32)>,
     cfg_node_count: usize,
     cfg_internal_edge_count: usize,
     has_any_edge: bool,
-    constants: FxHashSet<u64>,
-    named_callees: FxHashSet<u64>,
-    strings: FxHashSet<String>,
+    constants: Vec<u64>,
+    imported_callees: Vec<u64>,
+    named_callees: Vec<u64>,
+    strings: Vec<String>,
+    exact_content_hash: u64,
+    stripped_exact_content_hash: u64,
 }
 
 impl FunctionFeatures {
-    pub(crate) fn retrieval_strings(&self) -> &FxHashSet<String> {
+    pub(crate) fn retrieval_strings(&self) -> &[String] {
         &self.strings
     }
 
+    pub(crate) fn constants(&self) -> &[u64] {
+        &self.constants
+    }
+
+    pub(crate) fn mnemonic_counts(&self) -> &[(u64, u32)] {
+        &self.mnemonic_counts
+    }
+
+    pub(crate) fn exact_content_hash(&self) -> u64 {
+        self.exact_content_hash
+    }
+
+    pub(crate) fn stripped_exact_content_hash(&self) -> u64 {
+        self.stripped_exact_content_hash
+    }
+
     pub(crate) fn estimated_heap_bytes(&self) -> usize {
-        // Hash table capacity includes an allowance for control bytes/alignment.
-        fn table<K, V>(map: &FxHashMap<K, V>) -> usize {
-            map.capacity() * (std::mem::size_of::<(K, V)>() + 16)
+        fn vec_bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * std::mem::size_of::<T>()
         }
-        fn set<K>(set: &FxHashSet<K>) -> usize {
-            set.capacity() * (std::mem::size_of::<K>() + 16)
-        }
-        table(&self.bb_mnemonic_counts)
-            + table(&self.instruction_content_counts)
-            + table(&self.instruction_pairs)
-            + self.instruction_sequence.capacity() * std::mem::size_of::<u64>()
-            + table(&self.topology_nodes)
-            + table(&self.topology_edges)
-            + set(&self.constants)
-            + set(&self.named_callees)
-            + set(&self.strings)
+        vec_bytes(&self.bb_mnemonic_counts)
+            + vec_bytes(&self.instruction_content_counts)
+            + vec_bytes(&self.stripped_call_content_counts)
+            + vec_bytes(&self.instruction_pairs)
+            + vec_bytes(&self.stripped_call_pairs)
+            + vec_bytes(&self.mnemonic_counts)
+            + vec_bytes(&self.topology_nodes_r0)
+            + vec_bytes(&self.topology_nodes_r1)
+            + vec_bytes(&self.topology_edges_r0)
+            + vec_bytes(&self.topology_edges_r1)
+            + vec_bytes(&self.constants)
+            + vec_bytes(&self.imported_callees)
+            + vec_bytes(&self.named_callees)
+            + vec_bytes(&self.strings)
             + self.strings.iter().map(String::capacity).sum::<usize>()
     }
 
@@ -68,44 +99,124 @@ impl FunctionFeatures {
                     other.cfg_internal_edge_count,
                     1.0,
                 );
-        0.5 * counts + 0.5 * histogram_overlap(&self.topology_nodes, &other.topology_nodes)
+        let node_denom = self.cfg_node_count.max(other.cfg_node_count);
+        let topo_r0 = sorted_histogram_overlap_with_total(
+            &self.topology_nodes_r0,
+            &other.topology_nodes_r0,
+            node_denom,
+        );
+        let topo_r1 = sorted_histogram_overlap_with_total(
+            &self.topology_nodes_r1,
+            &other.topology_nodes_r1,
+            node_denom,
+        );
+        // Blending 0-round local degree labels with 1-round WL labels preserves
+        // discrimination against rewired graphs while avoiding the global
+        // collapse that 2-round WL suffers when a patch inserts one guard block.
+        0.5 * counts + 0.5 * (0.5 * topo_r0 + 0.5 * topo_r1)
+    }
+
+    fn edge_topology_similarity(&self, other: &Self) -> f64 {
+        let edge_denom = self.cfg_internal_edge_count.max(other.cfg_internal_edge_count);
+        let r0 = sorted_histogram_overlap_with_total(
+            &self.topology_edges_r0,
+            &other.topology_edges_r0,
+            edge_denom,
+        );
+        let r1 = sorted_histogram_overlap_with_total(
+            &self.topology_edges_r1,
+            &other.topology_edges_r1,
+            edge_denom,
+        );
+        0.5 * r0 + 0.5 * r1
     }
 }
 
-fn histogram_overlap<K: Eq + Hash>(a: &FxHashMap<K, usize>, b: &FxHashMap<K, usize>) -> f64 {
-    let total = a.values().sum::<usize>().max(b.values().sum());
-    if total == 0 {
-        return 0.0;
+fn sorted_counts_from_vec<K: Ord>(mut items: Vec<K>) -> Vec<(K, u32)> {
+    if items.is_empty() {
+        return Vec::new();
     }
-    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    small
-        .iter()
-        .map(|(key, n)| n.min(large.get(key).unwrap_or(&0)))
-        .sum::<usize>() as f64
-        / total as f64
+    items.sort_unstable();
+    let mut out = Vec::with_capacity(items.len());
+    let mut iter = items.into_iter();
+    let mut current = iter.next().unwrap();
+    let mut count = 1u32;
+    for item in iter {
+        if item == current {
+            count = count.saturating_add(1);
+        } else {
+            out.push((current, count));
+            current = item;
+            count = 1;
+        }
+    }
+    out.push((current, count));
+    out.shrink_to_fit();
+    out
 }
 
-fn jaccard_u64(set_a: &FxHashSet<u64>, set_b: &FxHashSet<u64>) -> f64 {
-    if set_a.is_empty() && set_b.is_empty() {
+fn sorted_histogram_overlap_with_total<K: Ord>(
+    a: &[(K, u32)],
+    b: &[(K, u32)],
+    total: usize,
+) -> f64 {
+    if total == 0 || a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let (small, large) = if set_a.len() <= set_b.len() {
-        (set_a, set_b)
-    } else {
-        (set_b, set_a)
-    };
-    let intersection = small.iter().filter(|item| large.contains(*item)).count();
-    let union = set_a.len() + set_b.len() - intersection;
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut overlap = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            std::cmp::Ordering::Equal => {
+                overlap += a[i].1.min(b[j].1) as usize;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    overlap as f64 / total as f64
+}
+
+fn sorted_jaccard<K: Ord>(a: &[K], b: &[K]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 0.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut intersection = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                intersection += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    let union = a.len() + b.len() - intersection;
     intersection as f64 / union as f64
 }
 
-type TopologyHistograms = (FxHashMap<u64, usize>, FxHashMap<(u64, u64), usize>, usize);
+type TopologyHistograms = (
+    Vec<(u64, u32)>,
+    Vec<(u64, u32)>,
+    Vec<((u64, u64), u32)>,
+    Vec<((u64, u64), u32)>,
+    usize,
+);
 
 // Topological labels are independent of instruction text and address ordering.
 // Histogram overlap is a structural proxy, not an established node mapping.
 fn topology_histograms(func: &FunctionInfo) -> TopologyHistograms {
     let succ = internal_successors(func);
-    let mut pred = vec![Vec::new(); succ.len()];
+    let n = succ.len();
+    let mut pred = vec![Vec::new(); n];
     let mut internal_edge_count = 0usize;
     for (a, bs) in succ.iter().enumerate() {
         internal_edge_count += bs.len();
@@ -113,32 +224,36 @@ fn topology_histograms(func: &FunctionInfo) -> TopologyHistograms {
             pred[b].push(a);
         }
     }
-    let mut labels: Vec<_> = (0..succ.len())
+    let labels_r0: Vec<u64> = (0..n)
         .map(|i| stable_hash(&(pred[i].len(), succ[i].len())))
         .collect();
-    let mut next_labels = vec![0u64; succ.len()];
+    let mut labels_r1 = vec![0u64; n];
     let mut before = Vec::new();
     let mut after = Vec::new();
-    for _ in 0..2 {
-        for i in 0..succ.len() {
-            before.clear();
-            before.extend(pred[i].iter().map(|&j| labels[j]));
-            before.sort_unstable();
-            after.clear();
-            after.extend(succ[i].iter().map(|&j| labels[j]));
-            after.sort_unstable();
-            next_labels[i] = stable_hash(&(labels[i], &before, &after));
-        }
-        std::mem::swap(&mut labels, &mut next_labels);
+    for i in 0..n {
+        before.clear();
+        before.extend(pred[i].iter().map(|&j| labels_r0[j]));
+        before.sort_unstable();
+        after.clear();
+        after.extend(succ[i].iter().map(|&j| labels_r0[j]));
+        after.sort_unstable();
+        labels_r1[i] = stable_hash(&(labels_r0[i], &before, &after));
     }
-    let (mut nodes, mut edges) = (FxHashMap::default(), FxHashMap::default());
+    let mut edges_r0 = Vec::with_capacity(internal_edge_count);
+    let mut edges_r1 = Vec::with_capacity(internal_edge_count);
     for (a, bs) in succ.iter().enumerate() {
-        *nodes.entry(labels[a]).or_insert(0) += 1;
         for &b in bs {
-            *edges.entry((labels[a], labels[b])).or_insert(0) += 1;
+            edges_r0.push((labels_r0[a], labels_r0[b]));
+            edges_r1.push((labels_r1[a], labels_r1[b]));
         }
     }
-    (nodes, edges, internal_edge_count)
+    (
+        sorted_counts_from_vec(labels_r0),
+        sorted_counts_from_vec(labels_r1),
+        sorted_counts_from_vec(edges_r0),
+        sorted_counts_from_vec(edges_r1),
+        internal_edge_count,
+    )
 }
 
 /// Clamp a score to [0.0, 1.0] and replace NaN with 0.0.
@@ -223,22 +338,27 @@ fn write_normalized_operand(out: &mut String, operand: &str, token_type: Option<
     }
 }
 
-fn write_normalized_instruction_content(out: &mut String, instruction: &crate::InstructionInfo) {
+fn write_normalized_instruction_content(
+    out: &mut String,
+    instruction: &crate::InstructionInfo,
+    normalize_internal_code_symbols: bool,
+) {
     out.clear();
     push_ascii_lowercase(out, instruction.mnemonic.trim());
     for (index, operand) in instruction.operands.iter().enumerate() {
         out.push('\u{1f}');
-        write_normalized_operand(
-            out,
-            operand,
-            instruction.operand_types.get(index).copied(),
-        );
+        let token_type = instruction.operand_types.get(index).copied();
+        if normalize_internal_code_symbols && token_type == Some(64) {
+            out.push_str("<address>");
+        } else {
+            write_normalized_operand(out, operand, token_type);
+        }
     }
 }
 
 pub(crate) fn normalized_instruction_content(instruction: &crate::InstructionInfo) -> String {
     let mut key = String::with_capacity(instruction.mnemonic.len() + instruction.operands.len() * 8);
-    write_normalized_instruction_content(&mut key, instruction);
+    write_normalized_instruction_content(&mut key, instruction, false);
     key
 }
 
@@ -485,23 +605,29 @@ pub(crate) fn has_retargeted_call(
         })
 }
 
-/// True for call-like mnemonics across common architectures.
+/// True for call-like mnemonics across common architectures (case-insensitive).
 pub(crate) fn is_call_mnemonic(m: &str) -> bool {
     let m = m.trim();
-    m == "call"
-        || m == "callq"
-        || m == "calll"
-        || m == "bl"
-        || m == "blx"
-        || matches!(m, "blr" | "blraa" | "blrab" | "blraaz" | "blrabz")
-        || m == "jal"
-        || m == "jalr"
+    m.eq_ignore_ascii_case("call")
+        || m.eq_ignore_ascii_case("callq")
+        || m.eq_ignore_ascii_case("calll")
+        || m.eq_ignore_ascii_case("bl")
+        || m.eq_ignore_ascii_case("blx")
+        || m.eq_ignore_ascii_case("blr")
+        || m.eq_ignore_ascii_case("blraa")
+        || m.eq_ignore_ascii_case("blrab")
+        || m.eq_ignore_ascii_case("blraaz")
+        || m.eq_ignore_ascii_case("blrabz")
+        || m.eq_ignore_ascii_case("jal")
+        || m.eq_ignore_ascii_case("jalr")
 }
 
-/// True for return-like mnemonics across common architectures.
+/// True for return-like mnemonics across common architectures (case-insensitive).
 fn is_return_mnemonic(m: &str) -> bool {
     let m = m.trim();
-    m.starts_with("ret") || m == "bx lr" || m == "jr ra"
+    (m.len() >= 3 && m.as_bytes()[..3].eq_ignore_ascii_case(b"ret"))
+        || m.eq_ignore_ascii_case("bx lr")
+        || m.eq_ignore_ascii_case("jr ra")
 }
 
 fn is_informative_name(name: &str) -> bool {
@@ -510,34 +636,75 @@ fn is_informative_name(name: &str) -> bool {
 
 impl DiffAlgorithms {
     pub(crate) fn function_features(func: &FunctionInfo) -> FunctionFeatures {
-        let mut bb_mnemonic_counts = FxHashMap::default();
-        let mut instruction_content_counts = FxHashMap::default();
-        let mut constants = FxHashSet::default();
-        let mut named_callees = FxHashSet::default();
-        let mut strings: FxHashSet<_> = func.strings.iter().cloned().collect();
+        let mut bb_hashes = Vec::with_capacity(func.basic_blocks.len());
+        let mut constants = Vec::new();
+        let mut imported_callees = Vec::new();
+        let mut named_callees = Vec::new();
+        let mut strings: Vec<String> = func.strings.clone();
 
         let mut has_any_edge = false;
         for block in &func.basic_blocks {
             if !block.edges.is_empty() {
                 has_any_edge = true;
             }
-            *bb_mnemonic_counts
-                .entry(stable_hash(&block.mnemonic_hash))
-                .or_insert(0) += 1;
+            bb_hashes.push(stable_hash(&block.mnemonic_hash));
         }
-        let mut instruction_sequence = Vec::with_capacity(func.instructions.len());
+
+        let instr_len = func.instructions.len();
+        let mut instruction_sequence = Vec::with_capacity(instr_len);
+        let mut mnemonic_hashes = Vec::with_capacity(instr_len);
+        let mut stripped_sequence = Vec::new();
+        let mut has_internal_named_call = false;
         let mut normalized_buf = String::with_capacity(64);
-        for instruction in &func.instructions {
-            write_normalized_instruction_content(&mut normalized_buf, instruction);
+        let mut stripped_buf = String::with_capacity(64);
+        let mut mnemonic_buf = String::with_capacity(16);
+        let mut exact_hasher = FxHasher::default();
+        let mut stripped_exact_hasher = FxHasher::default();
+
+        for (idx, instruction) in func.instructions.iter().enumerate() {
+            mnemonic_buf.clear();
+            push_ascii_lowercase(&mut mnemonic_buf, instruction.mnemonic.trim());
+            mnemonic_hashes.push(stable_hash(&mnemonic_buf));
+
+            write_normalized_instruction_content(&mut normalized_buf, instruction, false);
             let instr_hash = stable_hash(&normalized_buf);
             instruction_sequence.push(instr_hash);
-            *instruction_content_counts.entry(instr_hash).or_insert(0) += 1;
+            exact_hasher.write(normalized_buf.as_bytes());
+            exact_hasher.write_u8(0xfe);
 
-            let is_call = is_call_mnemonic(&instruction.mnemonic.trim().to_ascii_lowercase());
+            let is_call = is_call_mnemonic(&mnemonic_buf);
+            let has_internal_code_sym = instruction
+                .operands
+                .iter()
+                .enumerate()
+                .any(|(i, op)| {
+                    instruction.operand_types.get(i).copied() == Some(64)
+                        && !is_generated_address_symbol(&op.trim().to_ascii_lowercase(), Some(64))
+                });
+            if has_internal_code_sym {
+                if !has_internal_named_call {
+                    has_internal_named_call = true;
+                    stripped_sequence.reserve(instr_len);
+                    stripped_sequence.extend_from_slice(&instruction_sequence[..idx]);
+                }
+                write_normalized_instruction_content(&mut stripped_buf, instruction, true);
+                let stripped_hash = stable_hash(&stripped_buf);
+                stripped_sequence.push(stripped_hash);
+                stripped_exact_hasher.write(stripped_buf.as_bytes());
+                stripped_exact_hasher.write_u8(0xfe);
+            } else {
+                if has_internal_named_call {
+                    stripped_sequence.push(instr_hash);
+                }
+                stripped_exact_hasher.write(normalized_buf.as_bytes());
+                stripped_exact_hasher.write_u8(0xfe);
+            }
+
             for (index, operand) in instruction.operands.iter().enumerate() {
                 let token_type = instruction.operand_types.get(index).copied();
                 // Capture non-generated named/imported call targets as a strong
-                // cross-build identity signal (similar to BinDiff/Diaphora).
+                // cross-build identity signal, keeping imports separate so
+                // symbolized-vs-stripped diffs never penalize stripped internals.
                 if is_call {
                     let trimmed = operand.trim();
                     let is_named_target = match token_type {
@@ -553,7 +720,11 @@ impl DiffAlgorithms {
                     };
                     if is_named_target {
                         let canonical = trimmed.strip_prefix('_').unwrap_or(trimmed);
-                        named_callees.insert(stable_hash(&canonical.to_ascii_lowercase()));
+                        let h = stable_hash(&canonical.to_ascii_lowercase());
+                        named_callees.push(h);
+                        if token_type == Some(67) {
+                            imported_callees.push(h);
+                        }
                     }
                 }
                 let raw = operand.trim_start_matches('#');
@@ -572,33 +743,81 @@ impl DiffAlgorithms {
                         _ => (2..0x10000).contains(&value),
                     };
                     if is_meaningful {
-                        constants.insert(value);
+                        constants.push(value);
                     }
                 }
                 if operand.starts_with('"') && operand.ends_with('"') {
-                    strings.insert(operand.clone());
+                    strings.push(operand.clone());
                 }
             }
         }
 
-        let mut instruction_pairs = FxHashMap::default();
+        let pair_count = instruction_sequence.len().saturating_sub(1);
+        let mut pair_vec = Vec::with_capacity(pair_count);
         for pair in instruction_sequence.windows(2) {
-            *instruction_pairs.entry((pair[0], pair[1])).or_insert(0) += 1;
+            pair_vec.push((pair[0], pair[1]));
         }
-        let (topology_nodes, topology_edges, cfg_internal_edge_count) = topology_histograms(func);
+        let instruction_pairs = sorted_counts_from_vec(pair_vec);
+        let instruction_content_counts = sorted_counts_from_vec(instruction_sequence);
+
+        let (stripped_call_content_counts, stripped_call_pairs) = if has_internal_named_call {
+            let mut sp_pairs = Vec::with_capacity(pair_count);
+            for pair in stripped_sequence.windows(2) {
+                sp_pairs.push((pair[0], pair[1]));
+            }
+            (
+                sorted_counts_from_vec(stripped_sequence),
+                sorted_counts_from_vec(sp_pairs),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let bb_mnemonic_counts = sorted_counts_from_vec(bb_hashes);
+        let mnemonic_counts = sorted_counts_from_vec(mnemonic_hashes);
+        constants.sort_unstable();
+        constants.dedup();
+        constants.shrink_to_fit();
+        imported_callees.sort_unstable();
+        imported_callees.dedup();
+        imported_callees.shrink_to_fit();
+        named_callees.sort_unstable();
+        named_callees.dedup();
+        named_callees.shrink_to_fit();
+        strings.sort_unstable();
+        strings.dedup();
+        strings.shrink_to_fit();
+
+        let (
+            topology_nodes_r0,
+            topology_nodes_r1,
+            topology_edges_r0,
+            topology_edges_r1,
+            cfg_internal_edge_count,
+        ) = topology_histograms(func);
+
         FunctionFeatures {
-            topology_nodes,
-            topology_edges,
-            instruction_pairs,
-            instruction_sequence,
             bb_mnemonic_counts,
             instruction_content_counts,
+            stripped_call_content_counts,
+            instruction_pairs,
+            stripped_call_pairs,
+            mnemonic_counts,
+            instruction_count: instr_len,
+            pair_count,
+            topology_nodes_r0,
+            topology_nodes_r1,
+            topology_edges_r0,
+            topology_edges_r1,
             cfg_node_count: func.basic_blocks.len(),
             cfg_internal_edge_count,
             has_any_edge,
             constants,
+            imported_callees,
             named_callees,
             strings,
+            exact_content_hash: exact_hasher.finish(),
+            stripped_exact_content_hash: stripped_exact_hasher.finish(),
         }
     }
 
@@ -619,6 +838,16 @@ impl DiffAlgorithms {
         features_a: &FunctionFeatures,
         features_b: &FunctionFeatures,
     ) -> (f64, MatchDetails) {
+        Self::compute_match_details_with_options(func_a, func_b, features_a, features_b, false)
+    }
+
+    pub(crate) fn compute_match_details_with_options(
+        func_a: &FunctionInfo,
+        func_b: &FunctionInfo,
+        features_a: &FunctionFeatures,
+        features_b: &FunctionFeatures,
+        ignore_internal_call_symbols: bool,
+    ) -> (f64, MatchDetails) {
         let cfg_similarity = sanitize_score(
             if !func_a.cfg_hash.is_empty() && func_a.cfg_hash == func_b.cfg_hash {
                 1.0
@@ -626,58 +855,64 @@ impl DiffAlgorithms {
                 features_a.structural_similarity(features_b)
             },
         );
-        let multiset_similarity = |a: &FxHashMap<u64, usize>,
-                                   b: &FxHashMap<u64, usize>,
-                                   count_a: usize,
-                                   count_b: usize| {
-            if count_a == 0 && count_b == 0 {
-                return 1.0;
-            }
-            if count_a == 0 || count_b == 0 {
-                return 0.0;
-            }
-            let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-            let matched: usize = small
-                .iter()
-                .map(|(key, count)| count.min(large.get(key).unwrap_or(&0)))
-                .sum();
-            matched as f64 / count_a.max(count_b) as f64
-        };
+        let multiset_similarity =
+            |a: &[(u64, u32)], b: &[(u64, u32)], count_a: usize, count_b: usize| {
+                if count_a == 0 && count_b == 0 {
+                    return 1.0;
+                }
+                if count_a == 0 || count_b == 0 {
+                    return 0.0;
+                }
+                sorted_histogram_overlap_with_total(a, b, count_a.max(count_b))
+            };
         let bb_similarity = sanitize_score(multiset_similarity(
             &features_a.bb_mnemonic_counts,
             &features_b.bb_mnemonic_counts,
             func_a.basic_blocks.len(),
             func_b.basic_blocks.len(),
         ));
+        let (instr_counts_a, instr_pairs_a) =
+            if ignore_internal_call_symbols && !features_a.stripped_call_content_counts.is_empty() {
+                (
+                    &features_a.stripped_call_content_counts,
+                    &features_a.stripped_call_pairs,
+                )
+            } else {
+                (
+                    &features_a.instruction_content_counts,
+                    &features_a.instruction_pairs,
+                )
+            };
+        let (instr_counts_b, instr_pairs_b) =
+            if ignore_internal_call_symbols && !features_b.stripped_call_content_counts.is_empty() {
+                (
+                    &features_b.stripped_call_content_counts,
+                    &features_b.stripped_call_pairs,
+                )
+            } else {
+                (
+                    &features_b.instruction_content_counts,
+                    &features_b.instruction_pairs,
+                )
+            };
         let instruction_multiset = sanitize_score(multiset_similarity(
-            &features_a.instruction_content_counts,
-            &features_b.instruction_content_counts,
-            func_a.instructions.len(),
-            func_b.instructions.len(),
+            instr_counts_a,
+            instr_counts_b,
+            features_a.instruction_count,
+            features_b.instruction_count,
         ));
         // Adjacent normalized instruction pairs retain operand order without
         // running a quadratic alignment for every retrieval candidate.
-        let pair_count_a = features_a.instruction_sequence.len().saturating_sub(1);
-        let pair_count_b = features_b.instruction_sequence.len().saturating_sub(1);
-        let instruction_similarity = if pair_count_a.max(pair_count_b) > 0 {
-            let (small, large) = if features_a.instruction_pairs.len()
-                <= features_b.instruction_pairs.len()
-            {
-                (&features_a.instruction_pairs, &features_b.instruction_pairs)
-            } else {
-                (&features_b.instruction_pairs, &features_a.instruction_pairs)
-            };
-            let overlap: usize = small
-                .iter()
-                .map(|(key, count)| count.min(large.get(key).unwrap_or(&0)))
-                .sum();
-            0.5 * instruction_multiset
-                + 0.5 * overlap as f64 / pair_count_a.max(pair_count_b) as f64
+        let pair_denom = features_a.pair_count.max(features_b.pair_count);
+        let instruction_similarity = if pair_denom > 0 {
+            let pair_overlap =
+                sorted_histogram_overlap_with_total(instr_pairs_a, instr_pairs_b, pair_denom);
+            0.5 * instruction_multiset + 0.5 * pair_overlap
         } else {
             instruction_multiset
         };
         let edge_similarity =
-            histogram_overlap(&features_a.topology_edges, &features_b.topology_edges);
+            sanitize_score(features_a.edge_topology_similarity(features_b));
         let name_similarity =
             if is_informative_name(&func_a.name) && is_informative_name(&func_b.name) {
                 sanitize_score(SimilarityAnalyzer::normalized_edit_distance(
@@ -688,15 +923,19 @@ impl DiffAlgorithms {
                 0.0
             };
         let has_callees = !func_a.callees.is_empty() || !func_b.callees.is_empty();
-        let has_named_callees =
-            !features_a.named_callees.is_empty() || !features_b.named_callees.is_empty();
+        let (callees_a, callees_b) = if ignore_internal_call_symbols {
+            (&features_a.imported_callees, &features_b.imported_callees)
+        } else {
+            (&features_a.named_callees, &features_b.named_callees)
+        };
+        let has_named_callees = !callees_a.is_empty() || !callees_b.is_empty();
         let call_similarity = sanitize_score(match (has_callees, has_named_callees) {
             (true, true) => {
                 0.4 * SimilarityAnalyzer::function_call_similarity(func_a, func_b)
-                    + 0.6 * jaccard_u64(&features_a.named_callees, &features_b.named_callees)
+                    + 0.6 * sorted_jaccard(callees_a, callees_b)
             }
             (true, false) => SimilarityAnalyzer::function_call_similarity(func_a, func_b),
-            (false, true) => jaccard_u64(&features_a.named_callees, &features_b.named_callees),
+            (false, true) => sorted_jaccard(callees_a, callees_b),
             (false, false) => 0.0,
         });
 
@@ -748,33 +987,60 @@ impl DiffAlgorithms {
     }
 
     pub(crate) fn instruction_content_overlap(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
-        let (small, large) = if a.instruction_content_counts.len()
-            <= b.instruction_content_counts.len()
-        {
-            (&a.instruction_content_counts, &b.instruction_content_counts)
-        } else {
-            (&b.instruction_content_counts, &a.instruction_content_counts)
-        };
-        let overlap: usize = small
-            .iter()
-            .map(|(key, count)| count.min(large.get(key).unwrap_or(&0)))
-            .sum();
-        let count = a
-            .instruction_sequence
-            .len()
-            .max(b.instruction_sequence.len());
-        if count == 0 {
-            0.0
-        } else {
-            overlap as f64 / count as f64
-        }
+        Self::instruction_content_overlap_with_options(a, b, false)
     }
 
-    pub(crate) fn retrieval_similarity(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
-        Self::instruction_content_overlap(a, b)
-            + jaccard_u64(&a.constants, &b.constants)
-            + jaccard_u64(&a.named_callees, &b.named_callees)
-            + SimilarityAnalyzer::jaccard_similarity(&a.strings, &b.strings)
+    pub(crate) fn instruction_content_overlap_with_options(
+        a: &FunctionFeatures,
+        b: &FunctionFeatures,
+        ignore_internal_call_symbols: bool,
+    ) -> f64 {
+        let count = a.instruction_count.max(b.instruction_count);
+        let left = if ignore_internal_call_symbols && !a.stripped_call_content_counts.is_empty() {
+            &a.stripped_call_content_counts
+        } else {
+            &a.instruction_content_counts
+        };
+        let right = if ignore_internal_call_symbols && !b.stripped_call_content_counts.is_empty() {
+            &b.stripped_call_content_counts
+        } else {
+            &b.instruction_content_counts
+        };
+        sorted_histogram_overlap_with_total(left, right, count)
+    }
+
+    /// Register- and operand-independent mnemonic multiset overlap.
+    pub(crate) fn mnemonic_overlap(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
+        sorted_histogram_overlap_with_total(
+            &a.mnemonic_counts,
+            &b.mnemonic_counts,
+            a.instruction_count.max(b.instruction_count),
+        )
+    }
+
+    pub(crate) fn string_overlap(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
+        sorted_jaccard(&a.strings, &b.strings)
+    }
+
+    pub(crate) fn constant_overlap(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
+        sorted_jaccard(&a.constants, &b.constants)
+    }
+
+    pub(crate) fn retrieval_similarity(
+        a: &FunctionFeatures,
+        b: &FunctionFeatures,
+        ignore_internal_call_symbols: bool,
+    ) -> f64 {
+        let callees = if ignore_internal_call_symbols {
+            sorted_jaccard(&a.imported_callees, &b.imported_callees)
+        } else {
+            sorted_jaccard(&a.named_callees, &b.named_callees)
+        };
+        Self::instruction_content_overlap_with_options(a, b, ignore_internal_call_symbols)
+            + 0.5 * Self::mnemonic_overlap(a, b)
+            + sorted_jaccard(&a.constants, &b.constants)
+            + callees
+            + sorted_jaccard(&a.strings, &b.strings)
     }
 
     /// Compute comprehensive similarity, returning `None` early without running
@@ -786,47 +1052,45 @@ impl DiffAlgorithms {
         features_a: &FunctionFeatures,
         features_b: &FunctionFeatures,
         min_comprehensive: f64,
+        ignore_internal_call_symbols: bool,
     ) -> Option<f64> {
         let mut weighted = features_a.structural_similarity(features_b) * 0.3;
         let mut total = 0.3;
         let has_callees = !func_a.callees.is_empty() || !func_b.callees.is_empty();
-        let has_named_callees =
-            !features_a.named_callees.is_empty() || !features_b.named_callees.is_empty();
+        let (callees_a, callees_b) = if ignore_internal_call_symbols {
+            (&features_a.imported_callees, &features_b.imported_callees)
+        } else {
+            (&features_a.named_callees, &features_b.named_callees)
+        };
+        let has_named_callees = !callees_a.is_empty() || !callees_b.is_empty();
         if has_callees || has_named_callees {
             let call_sim = match (has_callees, has_named_callees) {
                 (true, true) => {
                     0.4 * SimilarityAnalyzer::function_call_similarity(func_a, func_b)
-                        + 0.6 * jaccard_u64(&features_a.named_callees, &features_b.named_callees)
+                        + 0.6 * sorted_jaccard(callees_a, callees_b)
                 }
                 (true, false) => SimilarityAnalyzer::function_call_similarity(func_a, func_b),
-                (false, true) => jaccard_u64(&features_a.named_callees, &features_b.named_callees),
+                (false, true) => sorted_jaccard(callees_a, callees_b),
                 (false, false) => 0.0,
             };
             weighted += call_sim * 0.2;
             total += 0.2;
         }
         if !features_a.constants.is_empty() || !features_b.constants.is_empty() {
-            weighted += jaccard_u64(&features_a.constants, &features_b.constants) * 0.2;
+            weighted += sorted_jaccard(&features_a.constants, &features_b.constants) * 0.2;
             total += 0.2;
         }
         if !features_a.strings.is_empty() || !features_b.strings.is_empty() {
-            weighted +=
-                SimilarityAnalyzer::jaccard_similarity(&features_a.strings, &features_b.strings)
-                    * 0.1;
+            weighted += sorted_jaccard(&features_a.strings, &features_b.strings) * 0.1;
             total += 0.1;
         }
         let has_instructions = !func_a.instructions.is_empty() || !func_b.instructions.is_empty();
         if has_instructions {
             let total_with_seq = total + 0.2;
-            // Tight upper bound before running O(n*m) sequence edit distance:
-            // sequence similarity cannot exceed min(len_a, len_b) / max(len_a, len_b).
-            let max_len = func_a.instructions.len().max(func_b.instructions.len());
-            let min_len = func_a.instructions.len().min(func_b.instructions.len());
-            let seq_upper = if max_len == 0 {
-                1.0
-            } else {
-                min_len as f64 / max_len as f64
-            };
+            // Tight exact upper bound before running O(n*m) sequence edit distance:
+            // sequence similarity (1 - edit_dist / max_len) cannot exceed the
+            // multiset overlap of mnemonics (nor min_len / max_len).
+            let seq_upper = Self::mnemonic_overlap(features_a, features_b);
             if (weighted + 0.2 * seq_upper) / total_with_seq < min_comprehensive {
                 return None;
             }
@@ -976,15 +1240,13 @@ impl DiffAlgorithms {
         let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
         let mut in_deg = vec![0usize; n];
         for (i, bb) in func.basic_blocks.iter().enumerate() {
-            // Deterministic successor order regardless of extraction order.
-            let mut targets: Vec<u64> = bb.edges.clone();
-            targets.sort_unstable();
-            for target in targets {
+            for &target in &bb.edges {
                 if let Some(&j) = addr_to_idx.get(&target) {
                     succs[i].push(j);
                     in_deg[j] += 1;
                 }
             }
+            succs[i].sort_unstable();
         }
 
         // Shortest-path levels from the actual entry are independent of DFS
@@ -1043,6 +1305,52 @@ impl DiffAlgorithms {
 
         // Fixed precision so float noise can't split buckets.
         format!("md:{:.8}", md_index)
+    }
+
+    /// Build a fast mnemonic-hash -> prime table from precomputed feature histograms.
+    /// Operates over unique mnemonic hashes (O(functions * unique_mnemonics)) with
+    /// zero String allocations.
+    pub(crate) fn build_mnemonic_prime_table_from_features(
+        features_a: &[FunctionFeatures],
+        features_b: &[FunctionFeatures],
+    ) -> FxHashMap<u64, u64> {
+        let mut mnemonics: FxHashSet<u64> = FxHashSet::default();
+        for f in features_a.iter().chain(features_b.iter()) {
+            for &(mhash, _) in f.mnemonic_counts() {
+                mnemonics.insert(mhash);
+            }
+        }
+        let mut sorted: Vec<u64> = mnemonics.into_iter().collect();
+        sorted.sort_unstable();
+        let primes = Self::first_n_primes(sorted.len());
+        sorted.into_iter().zip(primes).collect()
+    }
+
+    pub(crate) fn calculate_small_primes_from_features(
+        features: &FunctionFeatures,
+        prime_table: &FxHashMap<u64, u64>,
+    ) -> u64 {
+        const MODULUS: u128 = (1u128 << 61) - 1;
+        fn pow_mod(mut base: u128, mut exp: u32) -> u128 {
+            let mut acc = 1u128;
+            while exp > 0 {
+                if exp & 1 != 0 {
+                    acc = (acc * base) % MODULUS;
+                }
+                exp >>= 1;
+                if exp > 0 {
+                    base = (base * base) % MODULUS;
+                }
+            }
+            acc
+        }
+        let mut product = 1u128;
+        for &(mhash, count) in features.mnemonic_counts() {
+            if let Some(&prime) = prime_table.get(&mhash) {
+                product = (product * pow_mod(prime as u128, count)) % MODULUS;
+            }
+        }
+        product as u64
     }
 
     /// Build a stable mnemonic -> prime table shared by both binaries:
@@ -1110,8 +1418,10 @@ impl DiffAlgorithms {
     /// generated address symbols are canonicalized.
     pub fn calculate_instruction_content_hash(func: &FunctionInfo) -> String {
         let mut hasher = Sha256::new();
+        let mut buf = String::with_capacity(64);
         for instr in &func.instructions {
-            hasher.update(normalized_instruction_content(instr).as_bytes());
+            write_normalized_instruction_content(&mut buf, instr, false);
+            hasher.update(buf.as_bytes());
             hasher.update([0xfe]);
         }
         let result = hasher.finalize();

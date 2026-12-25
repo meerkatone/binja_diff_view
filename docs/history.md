@@ -4,8 +4,8 @@ This file preserves earlier schema notes and validation measurements that were
 previously part of [How Binja Diff View works](how-it-works.md). Entries
 describe the behavior and results at the time they were recorded; later schemas
 supersede parts of them. For current behavior, see the main document. Match
-schema 27 (and patch-signature schema 17) is current. Changes in schemas 23 and
-24 were not recorded separately here.
+schema 30, extraction schema 14, and patch-signature schema 18 are current.
+Changes in schemas 23 and 24 were not recorded separately here.
 
 Some measurements rely on private inputs that are not in this repository, such
 as analyst-labelled BNDBs and `strings_delta.csv`. They are recorded as
@@ -13,6 +13,34 @@ evidence and cannot be reproduced from the repository alone.
 
 ## Security triage by schema
 
+- schema 30 / extraction schema 14 improves matching accuracy and engine
+  performance across symbolized-vs-stripped, patched, and cross-optimization
+  binaries without altering the schema-29 security-triage lattice:
+  - **Matching accuracy:** Seeds unique real symbol names before exact body
+    hashes and prevents `Exact` from pairing tiny (`<= 4` instruction) stubs
+    with distinct informative names; adds asymmetric symbolized-vs-stripped
+    normalization of internal `CodeSymbolToken` operands (lifting 4,934-function
+    `gdiplus.dll` PDB-vs-stripped recall from 98.12% to **99.98%** with 0 FP);
+    blends 0-round local degree with 1-round WL topology histograms so single
+    guard insertions do not collapse `edge_similarity`; adds Phase 6b symmetric
+    unique-string and unique-constant anchoring plus `RareConstantIndex`; and
+    upgrades `CallGraph` propagation with live accepted-match tracking, Rayon
+    parallel scoring, hub fan-out caps, self-recursion mismatch and disjoint
+    meaningful-string guards, and unique-string theft protection.
+  - **C++ extraction (schema 14):** Filters `ReadOnlyCodeSectionSemantics`
+    addresses out of `referencedString` so intra-function branch targets never
+    harvest machine-code bytes as ASCII strings, gates `imageStart + value`
+    string probing on PE image-relative tables (`>= 0x1000`), requires
+    `>= 0x10000` for plain `IntegerToken` absolute probes, and feeds AArch64
+    `adrp`+`add` resolved page-offset targets into string extraction.
+  - **Performance & memory:** Replaces per-function `FxHashMap`/`FxHashSet`
+    features with compact sorted `Vec` histograms and two-pointer merge overlap,
+    adds a sparse context-indexed fast path for giant duplicate `Exact` buckets
+    (17.1× speedup on `benchmark_neighbor_refinement.py`), tightens
+    `comprehensive_similarity_bounded` with `mnemonic_overlap`, adds O(1)
+    `canon_hash` block shortcuts and Rayon global block fallback, and reuses
+    Hirschberg IL scratch buffers. See [Testing](testing.md) for the full
+    BinDiff 8 / Diaphora accuracy and release benchmark tables.
 - schema 15 scores every changed or added function in a separate finite product
   lattice. Direct patch-delta facts join with one-hop call-neighbor context to a
   closure. Schema 20 computes that closure in one pass over immutable direct

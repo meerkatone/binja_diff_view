@@ -16,9 +16,11 @@ Binja Diff View is a native C++ UI plugin with a bundled Rust matching engine.
 It is intended for a **view-only community catalog listing**, with manual
 installation from [GitHub releases](https://github.com/meerkatone/binja_diff_view/releases).
 
-The **v0.1.16 macOS Apple Silicon** package was built for **Binary Ninja
-6.1.11338 development**, **core ABI 199**, **UI ABI 23**, and **Qt 6.11.1**.
-See the [v0.1.16 release notes](docs/releases/v0.1.16.md) for validation details.
+The **v0.1.17 macOS Apple Silicon** package was built for **Binary Ninja
+6.1.11379 development**, **core ABI 199**, **UI ABI 23**, and **Qt 6.11.1**.
+See the [v0.1.17 release notes](docs/releases/v0.1.17.md) for validation details.
+The [v0.1.16 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.16)
+remains available for build 11338 with match schema 29.
 The [v0.1.15 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.15)
 remains available for build 11338 with match schema 28.
 The [v0.1.14 package](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.14)
@@ -48,7 +50,7 @@ minimum build number does not guarantee that a prebuilt library works with
 every newer build; the native core ABI, UI ABI, and Qt version must match.
 
 1. Download the macOS ARM64 archive and `SHA256SUMS.txt` from the
-   [v0.1.16 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.16).
+   [v0.1.17 release](https://github.com/meerkatone/binja_diff_view/releases/tag/v0.1.17).
 2. In the download directory, check its checksum:
 
    ```sh
@@ -145,15 +147,18 @@ evidence rather than a verdict. Similarity includes instruction order and operan
 but does not prove semantic equivalence. Confidence is a heuristic method score,
 not a calibrated probability. Ambiguous inferred pairs are capped at 50%.
 
-Match schema 29 retains schema 28's unique exact/name anchor reservation
-(excluding incoming caller count from `Exact` so added call sites do not
-demote unchanged callees), multi-pass call-graph propagation, structurally-forced
-unique neighbor pairing, non-trivial `Structural` overlap, Laplace-smoothed
-neighborhood ranking, and monotone security-triage lattice, while adding
-CFG dominator-checked guards (Cooper–Harvey–Kennedy dominators over basic
-blocks) and lightweight disassembly block/edge diffing to filter out post-sink
-checks and detect reordered dominating guards and retargeted conditional
-branches guarding memory operations.
+Match schema 30 and extraction schema 14 retain schema 29's CFG dominator-checked
+guards and block/edge diffing while improving cross-optimization, patched, and
+symbolized-vs-stripped matching accuracy and engine throughput: unique real
+symbol names are seeded before exact body hashes (preventing tiny stubs from
+scrambling), asymmetric symbolized-vs-stripped pairs normalize internal call
+symbols without penalizing the stripped side, blended 0/1-round topology
+histograms preserve edge similarity across guard insertions, globally unique
+strings and distinctive constants anchor cross-optimization pairs, and live
+parallel call-graph propagation adds self-recursion and disjoint-string guards.
+Compact sorted-vector feature histograms, a sparse fast path for duplicate
+buckets, and flattened/reused block and IL alignment buffers cut matching and
+diff latency while keeping output deterministic.
 The first comparison of a database requests each
 function's analysis, because Binary Ninja restores functions lazily and an
 unvisited function otherwise renders without symbols. Older saved extractions
@@ -346,7 +351,7 @@ For community catalog submission and release checks, see
 
 Authenticated ARM64 calls (`blraa`, `blrab`, `blraaz`, `blrabz`) participate in
 call recognition alongside `bl` and `blr`. Authenticated branches and returns
-remain distinct. The engine regression suite (117 Rust tests) and all 14 CTest
+remain distinct. The engine regression suite (130 Rust tests) and all 14 CTest
 unit targets pass.
 
 Names and token text that are not valid UTF-8 are shown and stored with the

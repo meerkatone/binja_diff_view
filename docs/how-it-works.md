@@ -342,11 +342,15 @@ without changing behavior:
   `__LINE__` arguments to logging calls, remain literal.
 
 Function string context comes from each instruction's own code references
-(except `adrp`), data-wrapper references, and derived strings. An integer is
-also tried as an image-relative address only when that address lies in a
-section; a small offset such as `[x8, #0x1c0]` otherwise lands in the Mach-O
-header and collects load-command strings like `/usr/lib/dyld`. Rust preprocesses functions and immutable scoring features in
-parallel, then reuses those features across every matching phase.
+(except `adrp`), data-wrapper references, AArch64 `adrp`+`add` resolved
+page-offset targets, and derived strings. Extraction schema 14 skips
+code-section targets (`ReadOnlyCodeSectionSemantics`) when probing string
+references so intra-function branch targets never harvest accidental ASCII bytes
+from machine code, restricts `imageStart + value` probes to PE image-relative
+tables (`>= 0x1000`), and requires plain `IntegerToken` absolute string probes
+to be at least `0x10000` inside a non-code section. Rust preprocesses functions
+and immutable compact sorted-vector scoring features in a single parallel pass,
+then reuses those features across every matching phase.
 
 Rust accepts one-to-one pairs in ordered phases:
 
@@ -483,6 +487,34 @@ The matcher deliberately favors predictable runtime on large binaries:
     constants store `u64` keys, the Hungarian solver uses flat buffers, and
     fuzzy matching prunes via `comprehensive_similarity_bounded` before running
     the quadratic sequence DP;
+- schema 30 / extraction schema 14 improves matching accuracy on
+  symbolized-vs-stripped, patched, and cross-optimization pairs and speeds up
+  hot paths:
+  - unique real symbol names are seeded **before** exact body hashes, and the
+    `Exact` phase skips tiny (`<= 4` instruction) stubs with distinct
+    informative names so identical zero-offset GOT/import stubs do not scramble;
+  - asymmetric symbolized-vs-stripped detection compares internal `CodeSymbol`
+    coverage on each side and normalizes internal code-symbol operands when one
+    binary is stripped while keeping `ImportToken` callees literal;
+  - CFG topology histograms blend 0-round local `(in_deg, out_deg)` degrees
+    with 1-round Weisfeiler–Lehman labels (50/50) instead of brittle 2-round WL
+    labels, preserving edge similarity across single guard-block insertions;
+  - Phase 6b anchors globally unique strings (length >= 6) and distinctive
+    constants symmetrically after initial call-graph propagation, and fuzzy
+    matching adds a `RareConstantIndex` alongside `RareStringIndex` (using
+    `mnemonic_overlap >= 0.15` so cross-optimization `-O0` vs `-O2` pairs
+    survive);
+  - `CallGraph` propagation tracks live accepted matches across rounds and
+    phases, scores neighbors in parallel with Rayon, caps hub fan-out
+    (`MAX_HUB_CROSS_PRODUCT = 2500`), rejects weak matches with self-recursion
+    mismatches or disjoint meaningful strings, and protects unique-string
+    anchors from theft;
+  - per-function `FunctionFeatures` store compact sorted `Vec` histograms and
+    sorted deduped sets with two-pointer merge overlap, `Exact` giant duplicate
+    buckets (`|A|*|B| > 256`) use a sparse context-indexed fast path,
+    `comprehensive_similarity_bounded` tightens its pre-DP upper bound with
+    `mnemonic_overlap`, block line similarity short-circuits equal blocks via
+    `canon_hash`, and Hirschberg IL alignment reuses scratch buffers;
 - schema 26 introduced, and schema 27 retains, structurally-forced CallGraph
   matching when a pair's body score is below the relaxed neighborhood threshold
   and call-graph position forces it. The pair must be the only unmatched
@@ -591,7 +623,7 @@ on. The result is `Unknown`, `Possible`, `Strong`, or `Conflicting`:
 - Byte-size filters are independent of security scores, so low-scoring
   structural changes remain reachable.
 
-Patch signatures (signature schema 18, paired with match schema 29) record
+Patch signatures (signature schema 18, paired with match schema 30) record
 whole-block insertions and deletions as semantic lines and treat a confirmed
 absent anchor block as evaluated zero-similarity evidence. They prefer HLIL
 over MLIL, retain line addresses for navigation, and score patch blocks by

@@ -239,8 +239,11 @@ class ViewAddressLayout
 				continue;
 			const uint64_t end = start <= UINT64_MAX - length ? start + length : UINT64_MAX;
 			m_sections.emplace_back(start, end);
+			if (section->GetSemantics() == ReadOnlyCodeSectionSemantics)
+				m_codeSections.emplace_back(start, end);
 		}
 		mergeIntervals(m_sections);
+		mergeIntervals(m_codeSections);
 		for (const auto& segment : view->GetSegments())
 		{
 			if (!segment)
@@ -260,6 +263,7 @@ class ViewAddressLayout
 	bool hasSections() const { return !m_sections.empty(); }
 	bool imageRelativeTables() const { return m_imageRelativeTables; }
 	bool inSection(uint64_t address) const { return contains(m_sections, address); }
+	bool inCodeSection(uint64_t address) const { return contains(m_codeSections, address); }
 	bool inSegment(uint64_t address) const { return contains(m_segments, address); }
 	bool isMapped(uint64_t address) const { return inSegment(address) || inSection(address); }
 
@@ -298,6 +302,7 @@ class ViewAddressLayout
 	size_t m_pointerSize = 1;
 	bool m_imageRelativeTables = false;
 	std::vector<Range> m_sections;
+	std::vector<Range> m_codeSections;
 	std::vector<Range> m_segments;
 };
 
@@ -396,19 +401,20 @@ bool integerOperandIsAddress(const OperandAddressPolicy& policy, const Instructi
 // Constants that do not form an absolute image address, including bounds and
 // masks, remain literal. Other architectures have no page-offset immediates, so
 // `mov eax, 1` and `mov eax, 2` stay a semantic change.
-static bool isResolvedPageOffset(BinaryView* bv, const ViewAddressLayout& layout,
-    const ReferenceSource& source, const std::vector<InstructionTextToken>& lineTokens,
+static std::optional<uint64_t> resolvedPageOffsetTarget(BinaryView* bv,
+    const ViewAddressLayout& layout, const ReferenceSource& source,
+    const std::vector<InstructionTextToken>& lineTokens,
     const InstructionTextToken& token, bool isAarch64,
     const std::set<uint64_t>* knownReferences = nullptr)
 {
 	constexpr uint64_t kPageOffsetMask = 0xfff;
 	if (!bv || !isAarch64 || token.type != IntegerToken || !source.arch)
-		return false;
+		return std::nullopt;
 	std::optional<uint64_t> value = token.value;
 	if (*value > kPageOffsetMask)
 		value = displayedIntegerValue(token.text);
 	if (!value || *value > kPageOffsetMask)
-		return false;
+		return std::nullopt;
 	// The target must itself be mapped. An image-relative reading would accept
 	// a small constant as base + value, which trivially shares its own page
 	// offset.
@@ -420,21 +426,32 @@ static bool isResolvedPageOffset(BinaryView* bv, const ViewAddressLayout& layout
 	{
 		for (uint64_t target : *knownReferences)
 			if (isPageOffsetOf(target))
-				return true;
+				return target;
 	}
 	else
 	{
 		for (uint64_t target : bv->GetCodeReferencesFrom(source))
 			if (isPageOffsetOf(target))
-				return true;
+				return target;
 	}
 	auto destination = std::find_if(lineTokens.begin(), lineTokens.end(),
 	    [](const InstructionTextToken& candidate) { return candidate.type == RegisterToken; });
 	if (destination == lineTokens.end() || !source.func)
-		return false;
+		return std::nullopt;
 	RegisterValue result = source.func->GetRegisterValueAfterInstruction(
 	    source.arch, source.addr, source.arch->GetRegisterByName(destination->text));
-	return result.IsConstant() && isPageOffsetOf(static_cast<uint64_t>(result.value));
+	if (result.IsConstant() && isPageOffsetOf(static_cast<uint64_t>(result.value)))
+		return static_cast<uint64_t>(result.value);
+	return std::nullopt;
+}
+
+static bool isResolvedPageOffset(BinaryView* bv, const ViewAddressLayout& layout,
+    const ReferenceSource& source, const std::vector<InstructionTextToken>& lineTokens,
+    const InstructionTextToken& token, bool isAarch64,
+    const std::set<uint64_t>* knownReferences = nullptr)
+{
+	return resolvedPageOffsetTarget(
+	    bv, layout, source, lineTokens, token, isAarch64, knownReferences).has_value();
 }
 
 // A database restores functions lazily. Until something requests a function's
@@ -1067,9 +1084,15 @@ static std::optional<std::string> stringReferenceText(
 	    ? std::optional<std::string>(std::move(result)) : std::nullopt;
 }
 
-static std::optional<std::string> referencedString(BinaryView* bv, uint64_t address)
+static std::optional<std::string> referencedString(
+	BinaryView* bv, const ViewAddressLayout& layout, uint64_t address)
 {
 	if (!address)
+		return std::nullopt;
+	// Branch targets inside analyzed functions live in read-only code sections
+	// and can accidentally decode as short printable ASCII byte sequences.
+	if (layout.inCodeSection(address)
+	    && !bv->GetAnalysisFunctionsContainingAddress(address).empty())
 		return std::nullopt;
 	BNStringReference reference {};
 	if (!bv->GetStringAtAddress(address, reference))
@@ -1077,19 +1100,22 @@ static std::optional<std::string> referencedString(BinaryView* bv, uint64_t addr
 	return stringReferenceText(bv, reference);
 }
 
-static void addStringTarget(BinaryView* bv, size_t pointerSize, uint64_t address,
-	std::set<std::string>& strings)
+static void addStringTarget(BinaryView* bv, const ViewAddressLayout& layout, size_t pointerSize,
+	uint64_t address, std::set<std::string>& strings)
 {
 	if (!address)
 		return;
-	if (auto value = referencedString(bv, address))
+	if (auto value = referencedString(bv, layout, address))
 		strings.insert(std::move(*value));
 
 	// Resolve common data wrappers, including CFString objects. The data-reference
 	// table remains stable when disassembly rendering or annotations change.
-	for (uint64_t target : bv->GetDataReferencesFrom(address, pointerSize * 4))
-		if (auto value = referencedString(bv, target))
-			strings.insert(std::move(*value));
+	if (!layout.inCodeSection(address))
+	{
+		for (uint64_t target : bv->GetDataReferencesFrom(address, pointerSize * 4))
+			if (auto value = referencedString(bv, layout, target))
+				strings.insert(std::move(*value));
+	}
 }
 
 using FunctionStringMap = std::map<uint64_t, std::set<std::string>>;
@@ -1172,18 +1198,26 @@ static json matchFunctionToJson(BinaryView* bv, const ViewAddressLayout& layout,
 				// An `adrp` operand is a 4 KiB page base, not a reference: the string
 				// that happens to start on that page is unrelated to the function.
 				// The resolved address arrives through the next instruction's
-				// code reference, so `adrp` references are skipped below as well.
+				// code reference (or resolved register value), so `adrp` references
+				// are skipped below as well.
+				// Only probe absolute values >= 0x10000 for plain IntegerToken, and
+				// restrict image-base-relative probes to PE images with offsets >=
+				// 0x1000 so ordinary Mach-O/ELF immediates cannot land in __text and
+				// harvest garbage strings from machine code bytes.
 				if ((tok.type == DataSymbolToken || tok.type == PossibleAddressToken
 				        || tok.type == AddressDisplayToken || tok.type == IntegerToken)
 				    && mnemonic != "adrp" && tok.value != 0)
 				{
-					addStringTarget(bv, pointerSize, tok.value, referencedStrings);
-					// Image-relative tables point into sections. Offsets such as
-					// `[x8, #0x1c0]` would otherwise land in the Mach-O header and
-					// collect load-command strings like `/usr/lib/dyld`.
-					if (tok.value <= UINT64_MAX - imageStart
+					const bool absoluteOk = tok.type != IntegerToken
+					    || (tok.value >= OperandAddressPolicy::kMinimumAbsoluteAddress
+					        && layout.inSection(tok.value));
+					if (absoluteOk)
+						addStringTarget(bv, layout, pointerSize, tok.value, referencedStrings);
+					if (layout.imageRelativeTables()
+					    && tok.value >= OperandAddressPolicy::kMinimumImageRelativeOffset
+					    && tok.value <= UINT64_MAX - imageStart
 					    && layout.inSection(imageStart + tok.value))
-						addStringTarget(bv, pointerSize, imageStart + tok.value, referencedStrings);
+						addStringTarget(bv, layout, pointerSize, imageStart + tok.value, referencedStrings);
 				}
 				if (tok.type == InstructionToken && mnemonic.empty())
 				{
@@ -1226,10 +1260,13 @@ static json matchFunctionToJson(BinaryView* bv, const ViewAddressLayout& layout,
 				{
 					operands.push_back(t);
 					auto operandType = tok.type;
-					if (isResolvedPageOffset(
+					if (auto resolvedTarget = resolvedPageOffsetTarget(
 					        bv, layout, {func, bbArch.GetPtr(), line.addr}, line.tokens, tok,
 					        bbIsAarch64, &references))
+					{
 						operandType = AddressDisplayToken;
+						addStringTarget(bv, layout, pointerSize, *resolvedTarget, referencedStrings);
+					}
 					else if (tok.type == PossibleAddressToken
 					    || (tok.type == IntegerToken && memoryOperandDepth > 0))
 					{
@@ -1258,7 +1295,7 @@ static json matchFunctionToJson(BinaryView* bv, const ViewAddressLayout& layout,
 			}
 			if (mnemonic != "adrp")
 				for (uint64_t target : references)
-					addStringTarget(bv, pointerSize, target, referencedStrings);
+					addStringTarget(bv, layout, pointerSize, target, referencedStrings);
 			size_t length = bv->GetInstructionLength(bbArch.GetPtr(), line.addr);
 			// Matching consumes mnemonic and operand text. Raw bytes, instruction
 			// addresses, and per-instruction lengths were previously serialized but

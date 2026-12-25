@@ -339,5 +339,38 @@ Schema 27 release benchmark medians against the `v0.1.12` (`fcaabb1`) baseline:
 | 10×200 prepared snapshots | estimated heap | 41.32 MB | 38.09 MB | -7.8% |
 | `benchmark_block_pruning.py` | equal / unrelated | 0.81 ms / 1.62 ms | 0.78 ms / 1.48 ms | -3.7% / -8.6% |
 
+Schema 30 (`v0.1.17`) Apple Silicon release benchmark medians against the
+`v0.1.16` (`a492627`) baseline, with `result_parity: true` and bit-for-bit
+identical output SHA-256 digests on every parity benchmark:
+
+| Benchmark | Case | `v0.1.16` median | `v0.1.17` median | Speedup / Change |
+| --- | --- | ---: | ---: | ---: |
+| `benchmark_neighbor_refinement.py` (1,000 fns) | sparse call chain | 374.3 ms | 21.9 ms | **17.1× faster** |
+| `benchmark_snapshots.py` (10×200, 45 pairs) | JSON / prepared | 379.3 ms / 240.6 ms | 322.9 ms / 203.2 ms | -14.9% / -15.6% |
+| `benchmark_snapshots.py` (10×200) | prepared heap | 38.09 MB | 34.30 MB | -10.0% |
+| `benchmark_block_pruning.py` | equal / unrelated | 1.01 ms / 2.21 ms | 0.74 ms / 0.93 ms | -26.9% / **2.37×** |
+| `benchmark_il_alignment.py` | equal / shifted | 1.27 ms / 4.87 ms | 0.97 ms / 4.08 ms | -23.9% / -16.2% |
+| `benchmark_il_alignment.py` | unrelated-skew / token-shifted | 29.64 ms / 0.295 ms | 19.38 ms / 0.252 ms | -34.6% / -14.6% |
+| `VBoxDD.dylib` (7.1.10 → 7.2.0, 8,923 vs 8,583 fns) | analysis / total JSON / heap | 803.4 ms / 1,442.0 ms / 869.5 MB | 588.4 ms / 1,203.3 ms / 797.2 MB | -26.8% / -16.6% / -8.3% |
+| `gdiplus.dll` CVE-2026-32221 (5,169 vs 5,172 fns) | total JSON | 641.8 ms | 504.5 ms | -21.4% |
+
+See [Binja Diff View v0.1.17 release notes](releases/v0.1.17.md) for the release
+summary. Head-to-head matching accuracy against BinDiff 8 (IDA Classroom 9.5 +
+BinExport12) and Diaphora across a 5-scenario ARM64 Mach-O ground-truth suite
+(65 C functions, `-fvisibility=hidden`, `strip -S -x`, 313 ground-truth pairs)
+and real-world CVE binaries:
+
+| Scenario / Suite (GT) | BDV `v0.1.16` (TP/FP/FN, F1) | BDV `v0.1.17` (TP/FP/FN, F1) | BinDiff 8 (TP/FP/FN, F1) | Diaphora (TP/FP/FN, F1) |
+| --- | ---: | ---: | ---: | ---: |
+| `sym_vs_strip` (62) | 62/0/0 (100.00%) | **62/0/0 (100.00%)** | 62/0/0 (100.00%) | 62/0/0 (100.00%) |
+| `patch_stripped` (61) | 60/1/1 (98.36%) | **61/0/0 (100.00%)** | 61/1/0 (99.19%) | 58/1/3 (96.67%) |
+| `o1_vs_o2_stripped` (64) | 59/0/5 (95.93%) | **60/0/4 (96.77%)** | 62/0/2 (98.41%) | 58/0/6 (95.08%) |
+| `o0_vs_o2_stripped` (64) | 8/0/56 (22.22%) | **32/0/32 (66.67%)** | 38/22/26 (61.29%) | 32/3/32 (64.65%) |
+| `o2_vs_os_stripped` (62) | 60/0/2 (98.36%) | **61/0/1 (99.19%)** | 62/0/0 (100.00%) | 57/1/5 (95.00%) |
+| **ARM64 GT aggregate (313)** | 249/1/64 (**88.45%** F1; 99.60% P / 79.55% R) | **276/0/37 (93.72% F1; 100.00% P / 88.18% R)** | 285/23/28 (91.79% F1; 92.53% P / 91.05% R) | 267/5/46 (91.28% F1; 98.16% P / 85.30% R) |
+| `gdiplus.dll` PDB vs Stripped (4,934) | 4,841/0/93 (99.05% F1; 98.12% R) | **4,933/0/1 (99.99% F1; 99.98% R)** | — | — |
+| `gdiplus.dll` CVE-2026-32221 / CVE-2025-53766 | 5,156/5,156 & 5,266/5,266 BinDiff 8 agreement | **5,156/5,156 & 5,266/5,266** (-21.4% / -8.7% time) | reference | — |
+| `nwifi.sys` CVE-2024-30078 | 1,003/1,004 BinDiff 8 agreement | **1,003/1,004** (stripped GT 100.00% F1, -5.0% time) | reference | — |
+
 Store generated replay responses, detailed summaries, and benchmark runs under
 `build/`. They remain local and ignored by Git.
